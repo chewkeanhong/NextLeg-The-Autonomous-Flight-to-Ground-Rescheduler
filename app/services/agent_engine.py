@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from datetime import datetime, time, timedelta, timezone
 
 import httpx
@@ -35,7 +36,7 @@ from app.models.agent_state import (
     PassengerProfile,
     PassengerTripState,
 )
-from app.models.db_models import FlightBooking, User
+from app.models.db_models import FlightBooking, HotelBooking, User
 from app.models.flight import FlightStatus
 from app.services import mock_store
 from app.services.atlas_service import FlightNotFoundError, atlas_service
@@ -51,8 +52,31 @@ _BAGGAGE_BASE_MIN = 5
 _BAGGAGE_PER_BAG_MIN = 5
 # How long a confirmed Grab pickup window stays open.
 _GRAB_WINDOW_MIN = 15
-# Travel time from the airport to the rail terminus (e.g. KL Sentral).
-_KTM_TRANSFER_MIN = 75
+# Default transfer time from the arrivals hall to a city rail terminus
+# (e.g. KL Sentral); airport rail stations are a short platform walk instead.
+_RAIL_ACCESS_MIN_DEFAULT = 75
+_RAIL_ACCESS_MIN_BY_ORIGIN = {"KLIA": 15}
+
+# --- Transit mode optimizer (Grab vs KTM) ----------------------------------
+# Estimated Grab fares (MYR) per vehicle class on the KLIA -> KL corridor.
+_GRAB_FARE_BY_TIER: dict[str, float] = {
+    "STANDARD": 68.0,
+    "XL": 85.0,
+    "EXECUTIVE": 98.0,
+}
+# Spacious vehicle class booked for family travelers.
+_FAMILY_GRAB_TIER = "XL"
+# Rail ride duration + station-to-hotel last mile per route (demo model).
+_RAIL_RIDE_MIN_BY_ROUTE = {("KL Sentral", "Seremban"): 140}
+_RAIL_RIDE_MIN_DEFAULT = 30
+_RAIL_LASTMILE_MIN_BY_ROUTE = {("KL Sentral", "Seremban"): 15}
+_RAIL_LASTMILE_MIN_DEFAULT = 25
+# Full-fare airport rail ticket (MYR); concessions discount it per profile.
+_RAIL_FARE_MYR = 65.0
+_RAIL_FARE_FACTOR_BY_PROFILE = {"student": 0.4, "family_trip": 0.8}
+# Families price every extra transfer (luggage + kids), so rail needs a
+# bigger cost advantage before it wins for a family_trip profile.
+_FAMILY_RAIL_TRANSFER_PENALTY_MYR = 40.0
 
 # --- Traveler-profile-driven service selection ----------------------------
 # Premium vehicle class booked for business travelers (bypasses standard rail).
@@ -119,6 +143,20 @@ def _fmt(dt: datetime) -> str:
     return dt.strftime("%H:%M")
 
 
+def _next_hourly_slot(earliest: datetime) -> datetime:
+    """Round ``earliest`` up to the next top-of-hour rail departure slot.
+
+    Mirrors the mock KTM provider's scheduling so the optimizer's cost
+    estimate matches the departure the rail API actually confirms.
+    """
+
+    if earliest.minute == 0 and earliest.second == 0 and earliest.microsecond == 0:
+        return earliest
+    return (earliest + timedelta(hours=1)).replace(
+        minute=0, second=0, microsecond=0
+    )
+
+
 class TransitPlan(BaseModel):
     """The ground plan produced by :class:`TransitCalculatorAgent`."""
 
@@ -167,6 +205,16 @@ class TransitPlan(BaseModel):
             "(door-to-door night-fare ride) or TRANSIT_HOTEL (airport hotel "
             "plus a next-morning transfer)."
         ),
+    )
+
+    # Mode-optimizer decision (set when both booked legs were compared).
+    selected_mode: str = Field(
+        "GRAB",
+        description="Winning onward mode (GRAB or KTM) when the optimizer ran.",
+    )
+    mode_optimized: bool = Field(
+        False,
+        description="True when Grab and KTM were compared and one was chosen.",
     )
 
 
@@ -290,6 +338,7 @@ class TransitCalculatorAgent:
         state: PassengerTripState,
         user: User | None = None,
         traveler_type: str | None = None,
+        hotel: HotelBooking | None = None,
     ) -> TransitPlan:
         """Derive Grab pickup window and earliest KTM departure.
 
@@ -300,6 +349,9 @@ class TransitCalculatorAgent:
                 selection; when absent, a standard plan is produced.
             traveler_type: Explicit profile override (e.g. from the
                 dashboard's Settings page); wins over ``user.traveler_type``.
+            hotel: The traveler's hotel booking. Supplies the penalty model
+                (check-in time + hourly rate) the mode optimizer uses to
+                compare Grab vs KTM; without it no optimization runs.
         """
 
         arrival = state.flight.estimated_arrival
@@ -311,7 +363,14 @@ class TransitCalculatorAgent:
         )
         grab_start = ground_ready
         grab_end = ground_ready + timedelta(minutes=_GRAB_WINDOW_MIN)
-        ktm_earliest = ground_ready + timedelta(minutes=_KTM_TRANSFER_MIN)
+        # Rail access time depends on where the rail leg boards: an airport
+        # station (KLIA) is a short platform walk, while a city terminus
+        # first requires a transfer from the arrivals hall.
+        rail_access_min = _RAIL_ACCESS_MIN_BY_ORIGIN.get(
+            state.ktm.origin if state.ktm is not None else "",
+            _RAIL_ACCESS_MIN_DEFAULT,
+        )
+        ktm_earliest = ground_ready + timedelta(minutes=rail_access_min)
 
         await event_bus.publish(
             state.trip_id,
@@ -375,6 +434,28 @@ class TransitCalculatorAgent:
                 ),
                 data={"grab_service_tier": _BUSINESS_GRAB_TIER,
                       "rail_bypassed": True},
+            )
+        elif traveler_type == "family_trip":
+            grab_service_tier = _FAMILY_GRAB_TIER
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                "Family profile detected: Selecting a spacious "
+                f"{_FAMILY_GRAB_TIER} ride class and favoring door-to-door "
+                "legs to minimize transfers with luggage.",
+                {"traveler_type": traveler_type,
+                 "grab_service_tier": _FAMILY_GRAB_TIER},
+            )
+            state.log_action(
+                self.name,
+                "SELECT_FAMILY_SPACIOUS",
+                reasoning=(
+                    f"User '{traveler_name}' travels as a family; "
+                    f"{_FAMILY_GRAB_TIER} ride tier preferred, transfers "
+                    "minimized."
+                ),
+                data={"grab_service_tier": _FAMILY_GRAB_TIER},
             )
         else:
             await event_bus.publish(
@@ -490,6 +571,27 @@ class TransitCalculatorAgent:
                       "delay_minutes": delay_min},
             )
 
+        # -- Mode optimization: assign the single best transport mode -------
+        # Compares the door-to-door Grab ride against the KTM rail option on
+        # fare + expected hotel late-arrival penalty (+ profile weighting) so
+        # the executor books only the winning leg instead of always Grab.
+        selected_mode = "GRAB"
+        mode_optimized = False
+        if (
+            hotel is not None
+            and state.grab is not None
+            and state.ktm is not None
+            and not rail_closed
+            and not rail_bypassed
+        ):
+            selected_mode, mode_optimized = await self._optimize_mode(
+                state,
+                hotel=hotel,
+                traveler_type=traveler_type,
+                grab_tier=grab_service_tier,
+                ktm_earliest=ktm_earliest,
+            )
+
         await event_bus.publish(
             state.trip_id,
             self.name,
@@ -507,7 +609,7 @@ class TransitCalculatorAgent:
         reasoning = (
             f"arrival {_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m immigration "
             f"+ {baggage_min}m baggage => ground-ready {_fmt(ground_ready)}; "
-            f"KTM after {_KTM_TRANSFER_MIN}m transfer => {_fmt(ktm_earliest)}."
+            f"KTM after {rail_access_min}m transfer => {_fmt(ktm_earliest)}."
         )
         if concession_applied:
             reasoning += f" Student concession ({ktm_concession}) applied to rail/bus."
@@ -518,6 +620,8 @@ class TransitCalculatorAgent:
             )
         if rail_closed:
             reasoning += f" {rail_closure_reason} Night fallback: {night_fallback}."
+        if mode_optimized:
+            reasoning += f" Mode optimizer selected {selected_mode}."
         state.log_action(
             self.name,
             "COMPUTE_BUFFER",
@@ -529,7 +633,7 @@ class TransitCalculatorAgent:
             ground_ready_time=ground_ready,
             immigration_min=_IMMIGRATION_BUFFER_MIN,
             baggage_min=baggage_min,
-            transfer_min=_KTM_TRANSFER_MIN,
+            transfer_min=rail_access_min,
             grab_pickup_start=grab_start,
             grab_pickup_end=grab_end,
             ktm_earliest_departure=ktm_earliest,
@@ -542,7 +646,125 @@ class TransitCalculatorAgent:
             rail_closed=rail_closed,
             rail_closure_reason=rail_closure_reason,
             night_fallback=night_fallback,
+            selected_mode=selected_mode,
+            mode_optimized=mode_optimized,
         )
+
+    async def _optimize_mode(
+        self,
+        state: PassengerTripState,
+        *,
+        hotel: HotelBooking,
+        traveler_type: str,
+        grab_tier: str,
+        ktm_earliest: datetime,
+    ) -> tuple[str, bool]:
+        """Compare the Grab and KTM options and pick the best onward mode.
+
+        The optimizer minimizes the traveler's total disruption cost:
+        estimated fare + the hotel late-arrival penalty each option would
+        cause (families additionally price the extra rail transfers). Only
+        the winning leg is handed to the execution orchestrator.
+
+        Returns:
+            ``(selected_mode, True)`` with ``selected_mode`` one of
+            ``GRAB`` / ``KTM``.
+        """
+
+        assert state.grab is not None and state.ktm is not None
+        arrival = state.flight.estimated_arrival
+
+        # Grab: door-to-door along the originally planned ground chain, so
+        # its hotel arrival is the new ETA + the planned airport->hotel time.
+        planned_ground = hotel.original_check_in - state.flight.scheduled_arrival
+        grab_hotel_arrival = arrival + planned_ground
+        grab_fare = _GRAB_FARE_BY_TIER.get(
+            grab_tier, _GRAB_FARE_BY_TIER["STANDARD"]
+        )
+
+        # KTM: earliest feasible departure (the rail provider rounds up to
+        # the next hourly slot), then ride + last-mile transfer to the hotel.
+        route = (state.ktm.origin, state.ktm.destination)
+        rail_departure = _next_hourly_slot(ktm_earliest)
+        rail_hotel_arrival = rail_departure + timedelta(
+            minutes=_RAIL_RIDE_MIN_BY_ROUTE.get(route, _RAIL_RIDE_MIN_DEFAULT)
+            + _RAIL_LASTMILE_MIN_BY_ROUTE.get(route, _RAIL_LASTMILE_MIN_DEFAULT)
+        )
+        rail_fare = _RAIL_FARE_MYR * _RAIL_FARE_FACTOR_BY_PROFILE.get(
+            traveler_type, 1.0
+        )
+
+        def _late_penalty(hotel_arrival: datetime) -> float:
+            hours = max(
+                (hotel_arrival - hotel.original_check_in).total_seconds() / 3600,
+                0.0,
+            )
+            # Same whole/half-hour charging rule as the Hospitality Agent.
+            return round(
+                math.ceil(hours * 2) / 2 * hotel.hourly_late_penalty, 2
+            )
+
+        grab_penalty = _late_penalty(grab_hotel_arrival)
+        rail_penalty = _late_penalty(rail_hotel_arrival)
+
+        grab_score = grab_fare + grab_penalty
+        rail_score = rail_fare + rail_penalty
+        if traveler_type == "family_trip":
+            rail_score += _FAMILY_RAIL_TRANSFER_PENALTY_MYR
+
+        selected = "KTM" if rail_score < grab_score else "GRAB"
+        selected_score = rail_score if selected == "KTM" else grab_score
+        other_score = grab_score if selected == "KTM" else rail_score
+
+        await event_bus.publish(
+            state.trip_id,
+            self.name,
+            "CALCULATE",
+            f"Mode optimizer comparing onward options: Grab ({grab_tier}) "
+            f"door-to-door reaches the hotel ~{_fmt(grab_hotel_arrival)} -> "
+            f"fare MYR {grab_fare:.2f} + late penalty MYR {grab_penalty:.2f} "
+            f"= MYR {grab_score:.2f}; KTM departing {_fmt(rail_departure)} "
+            f"reaches the hotel ~{_fmt(rail_hotel_arrival)} -> fare MYR "
+            f"{rail_fare:.2f} + late penalty MYR {rail_penalty:.2f} = MYR "
+            f"{rail_score:.2f}.",
+            {
+                "grab_hotel_arrival": grab_hotel_arrival.isoformat(),
+                "grab_total_myr": grab_score,
+                "rail_departure": rail_departure.isoformat(),
+                "rail_hotel_arrival": rail_hotel_arrival.isoformat(),
+                "rail_total_myr": rail_score,
+            },
+        )
+        await event_bus.publish(
+            state.trip_id,
+            self.name,
+            "CALCULATE",
+            f"Mode optimizer decision: {selected} minimizes the total "
+            f"disruption cost (MYR {selected_score:.2f} vs MYR "
+            f"{other_score:.2f}) for the {traveler_type} profile - only the "
+            f"{selected} leg will be rebooked.",
+            {
+                "selected_mode": selected,
+                "grab_total_myr": grab_score,
+                "rail_total_myr": rail_score,
+            },
+        )
+        state.log_action(
+            self.name,
+            "OPTIMIZE_TRANSPORT_MODE",
+            reasoning=(
+                f"Selected {selected}: total MYR {selected_score:.2f} vs "
+                f"MYR {other_score:.2f} (fare + expected hotel penalty)."
+            ),
+            data={
+                "selected_mode": selected,
+                "grab_total_myr": grab_score,
+                "rail_total_myr": rail_score,
+                "grab_hotel_arrival": grab_hotel_arrival.isoformat(),
+                "rail_hotel_arrival": rail_hotel_arrival.isoformat(),
+            },
+        )
+        return selected, True
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +806,29 @@ class ExecutionOrchestratorAgent:
             tasks = []
             bypassed: list[dict[str, object]] = []
             if state.grab is not None:
-                tasks.append(self._exec_grab(client, state, plan))
+                if plan.mode_optimized and plan.selected_mode == "KTM":
+                    # The mode optimizer assigned the rail leg: the existing
+                    # Grab booking stays untouched instead of being
+                    # rescheduled.
+                    await event_bus.publish(
+                        state.trip_id, self.name, "EXECUTE",
+                        "Mode optimizer assigned the rail leg: keeping the "
+                        f"pre-booked Grab ride {state.grab.booking_id} "
+                        "untouched instead of rescheduling it.",
+                        {"provider": "GRAB", "outcome": "BYPASSED",
+                         "reason": "mode_optimizer"},
+                    )
+                    state.log_action(
+                        self.name, "SKIP_GRAB",
+                        reasoning=(
+                            f"Rail selected by the mode optimizer; Grab "
+                            f"{state.grab.booking_id} left untouched."
+                        ),
+                        data={"booking_id": state.grab.booking_id},
+                    )
+                    bypassed.append({"provider": "GRAB", "outcome": "BYPASSED"})
+                else:
+                    tasks.append(self._exec_grab(client, state, plan))
             if state.ktm is not None:
                 if plan.rail_closed:
                     # Geographic night cutoff: the line is closed, so the
@@ -628,6 +872,26 @@ class ExecutionOrchestratorAgent:
                         self.name, "BYPASS_RAIL",
                         reasoning=(
                             f"Business profile: standard rail skipped; ticket "
+                            f"{state.ktm.ticket_id} left untouched."
+                        ),
+                        data={"ticket_id": state.ktm.ticket_id},
+                    )
+                    bypassed.append({"provider": "KTM", "outcome": "BYPASSED"})
+                elif plan.mode_optimized and plan.selected_mode == "GRAB":
+                    # The mode optimizer assigned the door-to-door ride: the
+                    # rail ticket stays untouched instead of being rebooked.
+                    await event_bus.publish(
+                        state.trip_id, self.name, "EXECUTE",
+                        "Mode optimizer assigned the door-to-door Grab "
+                        "ride: skipping the KTM rebooking for ticket "
+                        f"{state.ktm.ticket_id}.",
+                        {"provider": "KTM", "outcome": "BYPASSED",
+                         "reason": "mode_optimizer"},
+                    )
+                    state.log_action(
+                        self.name, "SKIP_RAIL",
+                        reasoning=(
+                            f"Grab selected by the mode optimizer; ticket "
                             f"{state.ktm.ticket_id} left untouched."
                         ),
                         data={"ticket_id": state.ktm.ticket_id},
@@ -903,6 +1167,29 @@ async def _load_user_for_trip(trip_id: str) -> User | None:
         return None
 
 
+async def _load_hotel_for_trip(trip_id: str) -> HotelBooking | None:
+    """Resolve the traveler's :class:`HotelBooking` for ``trip_id``.
+
+    The PNR links to the owner's flight booking; the same owner's hotel
+    supplies the penalty model (check-in time + hourly rate) that the mode
+    optimizer uses to compare transport options. Returns ``None`` when no
+    hotel record matches (legacy sandbox trips keep the legacy behavior).
+    """
+
+    try:
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(HotelBooking)
+                .join(FlightBooking, FlightBooking.user_id == HotelBooking.user_id)
+                .where(FlightBooking.pnr == trip_id)
+                .limit(1)
+            )
+            return result.scalar_one_or_none()
+    except Exception as exc:  # noqa: BLE001 - planning must never crash on hotel lookup
+        logger.warning("Could not load hotel for trip %s: %s", trip_id, exc)
+        return None
+
+
 async def run_trip_agent_loop(
     trip_id: str,
     *,
@@ -934,6 +1221,9 @@ async def run_trip_agent_loop(
     # Resolve the traveler profile from SQLite so downstream agents can apply
     # type-specific rules (student concessions, business premium tiers).
     user = await _load_user_for_trip(trip_id)
+    # The hotel booking supplies the penalty model the mode optimizer uses to
+    # compare the Grab and KTM options (fare + expected late penalty).
+    hotel = await _load_hotel_for_trip(trip_id)
 
     monitor = DisruptionMonitorAgent()
     calculator = TransitCalculatorAgent()
@@ -953,7 +1243,7 @@ async def run_trip_agent_loop(
         return state
 
     plan = await calculator.calculate(
-        state, user=user, traveler_type=traveler_type
+        state, user=user, traveler_type=traveler_type, hotel=hotel
     )
     results = await executor.execute(
         state, plan, force_ktm_soldout=force_ktm_soldout

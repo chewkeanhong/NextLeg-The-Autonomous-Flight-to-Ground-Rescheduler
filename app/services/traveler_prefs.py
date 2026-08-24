@@ -21,11 +21,13 @@ class TravelerPrefs:
 _prefs = TravelerPrefs()
 
 #: Map the frontend profile classes onto backend traveler_type semantics.
+#: family_trip stays distinct so the agents can apply family-specific rules
+#: (spacious ride tier, transfer-averse mode selection).
 _BACKEND_TYPE_BY_PROFILE = {
     "standard_leisure": "standard",
     "business_executive": "business",
     "student": "student",
-    "family_trip": "standard",
+    "family_trip": "family_trip",
 }
 
 

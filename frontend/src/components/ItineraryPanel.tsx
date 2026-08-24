@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { Itinerary } from "../types";
 import type { ItinerarySnapshot } from "../lib/deriveItinerary";
 import { applyOffset, toClock } from "../lib/time";
+import { TRAVELER_TYPE_META, useUser } from "../context/UserContext";
 import { StatusBadge, TripStatusBadge } from "./StatusBadge";
 
 interface ItineraryPanelProps {
@@ -88,6 +89,10 @@ export function ItineraryPanel({
   error,
 }: ItineraryPanelProps) {
   const { grab, ktm, hotel, finalStatus } = snapshot;
+  // The profile tag beside the traveler name tracks the active Settings
+  // profile (global context), not the traveler_type seeded in the DB.
+  const { profile } = useUser();
+  const profileLabel = TRAVELER_TYPE_META[profile.travelerType].label;
 
   if (!base) {
     return (
@@ -154,7 +159,7 @@ export function ItineraryPanel({
             {base.traveler.name}
           </span>{" "}
           <span className="uppercase text-slate-500">
-            ({base.traveler.traveler_type})
+            ({profileLabel})
           </span>
         </span>
         <span className="font-mono">{flight.pnr}</span>
@@ -220,7 +225,9 @@ export function ItineraryPanel({
               accent="bg-emerald-500/15 text-emerald-300"
               title="Grab pickup"
               subtitle={
-                grab.failed
+                grab.skipped
+                  ? "Mode optimizer assigned the rail leg"
+                  : grab.failed
                   ? "Reschedule failed — passenger alerted"
                   : grab.nightFare
                   ? "Night-fare pricing applied"
@@ -234,7 +241,9 @@ export function ItineraryPanel({
                   : undefined
               }
               badge={
-                grab.failed ? (
+                grab.skipped ? (
+                  <Pill tone="sky">RAIL CHOSEN</Pill>
+                ) : grab.failed ? (
                   <Pill tone="rose">FAILED</Pill>
                 ) : grabChanged ? (
                   <Pill tone="emerald">RESCHEDULED</Pill>

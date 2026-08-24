@@ -35,7 +35,7 @@ from app.models.schemas import (
     NegotiationResult,
     PenaltyBreakdown,
 )
-from app.services.approval_gate import approval_gate
+from app.services.approval_gate import ApprovalSuperseded, approval_gate
 from app.services.event_bus import event_bus
 
 logger = logging.getLogger("nextleg.hospitality_agent")
@@ -98,6 +98,12 @@ class HospitalityAgent:
         # 1) Fetch the hotel booking and associated user + flight records.
         # ------------------------------------------------------------------
         new_flight_eta = _as_aware(new_flight_eta)
+
+        # A newer negotiation for this booking supersedes any execution still
+        # paused on a human approval from a previous run (e.g. the traveler
+        # saved a new budget and the trip was re-planned): the stale run
+        # aborts quietly instead of lingering on the gate.
+        approval_gate.supersede(hotel_booking_id)
 
         hotel = await session.get(HotelBooking, hotel_booking_id)
         if hotel is None:
@@ -286,7 +292,13 @@ class HospitalityAgent:
         )
 
         gate = approval_gate.request_approval(hotel_booking_id)
-        await gate.wait()  # Paused until the human approves.
+        await gate.event.wait()  # Paused until the human approves.
+        if gate.superseded:
+            # Woken by a newer negotiation, not by a human decision.
+            raise ApprovalSuperseded(
+                f"Negotiation for hotel booking {hotel_booking_id} was "
+                "superseded by a newer run."
+            )
 
         await event_bus.publish(
             trip_id,

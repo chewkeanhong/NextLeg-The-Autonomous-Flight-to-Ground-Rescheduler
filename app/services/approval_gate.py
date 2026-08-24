@@ -6,6 +6,12 @@ mechanism: the agent registers a pending approval (an :class:`asyncio.Event`)
 keyed by the hotel booking id, ``await``s it, and the
 ``POST /api/agent/approve-penalty`` endpoint releases it.
 
+Starting a newer negotiation for the same booking (e.g. the traveler saved a
+new autonomy budget and the trip is re-planned) supersedes any paused
+execution: its event is set so it wakes up, flagged ``superseded`` so it
+aborts quietly instead of resuming a stale negotiation, and it is dropped
+from the registry so a human approval can never release a stale run.
+
 The gate is in-process and single-writer by design (hackathon sandbox), which
 keeps the trust boundary explicit without needing an external queue.
 """
@@ -14,45 +20,77 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 
 logger = logging.getLogger("nextleg.approval_gate")
+
+
+class ApprovalSuperseded(Exception):
+    """Raised inside a paused execution that a newer negotiation replaced."""
+
+
+@dataclass
+class ApprovalEntry:
+    """One paused execution awaiting a human decision."""
+
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    superseded: bool = False
 
 
 class ApprovalGate:
     """Registry of paused agent executions awaiting human approval."""
 
     def __init__(self) -> None:
-        self._pending: dict[int, asyncio.Event] = {}
+        self._pending: dict[int, ApprovalEntry] = {}
 
-    def request_approval(self, hotel_booking_id: int) -> asyncio.Event:
-        """Register (or reuse) the pending approval for a hotel booking.
+    def request_approval(self, hotel_booking_id: int) -> ApprovalEntry:
+        """Register the pending approval for a hotel booking.
 
-        Returns the :class:`asyncio.Event` the caller must ``await``. Reusing
-        an existing event means concurrent negotiations for the same booking
-        are all released by a single human approval.
+        Returns the :class:`ApprovalEntry` the caller must ``await``. Any
+        older paused execution for the same booking is superseded first.
         """
 
-        event = self._pending.get(hotel_booking_id)
-        if event is None:
-            event = asyncio.Event()
-            self._pending[hotel_booking_id] = event
+        self.supersede(hotel_booking_id)
+        entry = ApprovalEntry()
+        self._pending[hotel_booking_id] = entry
         logger.info(
             "Approval gate: execution paused for hotel_booking=%d",
             hotel_booking_id,
         )
-        return event
+        return entry
+
+    def supersede(self, hotel_booking_id: int) -> bool:
+        """Wake and drop any paused execution for this booking.
+
+        Used when a newer negotiation starts for the same booking: the stale
+        paused run wakes up flagged as superseded and aborts quietly, and the
+        registry no longer answers approvals for it. Returns ``True`` when a
+        paused execution was superseded.
+        """
+
+        entry = self._pending.pop(hotel_booking_id, None)
+        if entry is None:
+            return False
+        entry.superseded = True
+        entry.event.set()
+        logger.info(
+            "Approval gate: paused execution for hotel_booking=%d superseded "
+            "by a newer negotiation.",
+            hotel_booking_id,
+        )
+        return True
 
     def approve(self, hotel_booking_id: int) -> bool:
         """Release a paused execution. Returns ``False`` when nothing waits."""
 
-        event = self._pending.pop(hotel_booking_id, None)
-        if event is None:
+        entry = self._pending.pop(hotel_booking_id, None)
+        if entry is None:
             logger.warning(
                 "Approval gate: no pending approval for hotel_booking=%d",
                 hotel_booking_id,
             )
             return False
-        event.set()
+        entry.event.set()
         logger.info(
             "Approval gate: human approval received for hotel_booking=%d",
             hotel_booking_id,

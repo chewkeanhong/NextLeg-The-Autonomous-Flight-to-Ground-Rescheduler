@@ -46,6 +46,7 @@ from app.services.agent_engine import run_trip_agent_loop
 from app.services.atlas_service import atlas_service
 from app.services.event_bus import event_bus
 from app.services.hospitality_agent import hospitality_agent
+from app.services.approval_gate import ApprovalSuperseded
 from app.services.traveler_prefs import (
     effective_backend_traveler_type,
     get_prefs,
@@ -67,6 +68,13 @@ DISRUPTION_CAUSES: tuple[str, ...] = (
 
 #: PNRs already disrupted in this process - never re-disrupted on later scans.
 DISRUPTED_PNRS: set[str] = set()
+
+#: The disruption (delay + cause) pinned per PNR for the process lifetime.
+#: Settings-driven re-plans re-emit the SAME disruption: everyone rides the
+#: same flight, so its delay cannot change just because the traveler profile
+#: or the autonomy budget did. This keeps the dashboard's late-arrival time
+#: stable across configuration changes.
+_PINNED_DISRUPTIONS: dict[str, dict[str, Any]] = {}
 
 #: Whether the forced first scan has already run this process.
 _first_scan_done = False
@@ -104,11 +112,22 @@ async def simulate_environment_disruption(
     """
 
     pnr = booking.pnr
-    delay = delay_minutes if delay_minutes is not None else random.randint(
-        settings.SIMULATION_DELAY_MIN_MINUTES,
-        settings.SIMULATION_DELAY_MAX_MINUTES,
-    )
-    selected_cause = cause or random.choice(DISRUPTION_CAUSES)
+    pinned = _PINNED_DISRUPTIONS.get(pnr)
+    if pinned is not None:
+        # A re-plan of an already-disrupted flight replays the original
+        # disruption verbatim (same flight, same delay, same cause).
+        delay = pinned["delay_minutes"]
+        selected_cause = pinned["cause"]
+    else:
+        delay = delay_minutes if delay_minutes is not None else random.randint(
+            settings.SIMULATION_DELAY_MIN_MINUTES,
+            settings.SIMULATION_DELAY_MAX_MINUTES,
+        )
+        selected_cause = cause or random.choice(DISRUPTION_CAUSES)
+        _PINNED_DISRUPTIONS[pnr] = {
+            "delay_minutes": delay,
+            "cause": selected_cause,
+        }
 
     previous_eta = booking.scheduled_arrival
     new_eta = previous_eta + timedelta(minutes=delay)
@@ -238,6 +257,11 @@ async def _run_hospitality_handoff(
                         negotiation.escalation_note,
                         {"hotel_booking_id": hotel.id},
                     )
+    except ApprovalSuperseded:
+        # A newer configuration run took over this negotiation; not an error.
+        logger.info(
+            "Hospitality handoff for pnr=%s superseded by a newer run.", pnr
+        )
     except Exception as exc:  # noqa: BLE001 - contain background-job errors
         logger.exception("Hospitality handoff failed for pnr=%s", pnr)
         await event_bus.publish(

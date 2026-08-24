@@ -11,7 +11,7 @@ import {
 } from "../context/UserContext";
 import { useAgentStream } from "../hooks/useAgentStream";
 import { deriveItinerary, emptySnapshot } from "../lib/deriveItinerary";
-import { getItinerary } from "../lib/api";
+import { getItinerary, saveTravelerPrefs } from "../lib/api";
 import { ACTIVE_USER_ID, TRIP_ID } from "../config";
 import type { Itinerary } from "../types";
 
@@ -60,6 +60,22 @@ export function DashboardPage() {
   useEffect(() => {
     void loadItinerary();
   }, [loadItinerary]);
+
+  // The backend keeps its own copy of the active configuration; push the
+  // panel's values whenever they change so the autonomous pipeline (hotel
+  // autonomy budget included) ALWAYS matches what the traveler sees in
+  // Settings - never a hardcoded default. Sync-only: no re-plan triggered
+  // (the Settings page owns the explicit Save -> re-plan flow).
+  useEffect(() => {
+    void saveTravelerPrefs({
+      traveler_type: profile.travelerType,
+      auto_approve_limit: profile.autoApproveLimit,
+      replan: false,
+    }).catch(() => {
+      // Backend not up yet: the pipeline falls back to its compiled
+      // defaults until the next successful sync.
+    });
+  }, [profile]);
 
   // When a run finishes (DONE event), refresh the itinerary snapshot so the
   // panel reflects the healed schedule persisted by the agents. While a live

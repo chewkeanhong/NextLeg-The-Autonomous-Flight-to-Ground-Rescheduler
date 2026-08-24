@@ -126,7 +126,19 @@ def _seed_trips() -> dict[str, dict[str, Any]]:
                 "pickup_location": "KLIA Terminal 1 Arrivals Hall",
                 "passenger_name": "Aiman Hafiz",
             },
-            "ktm": None,
+            # Onward airport rail option (boards at KLIA itself): after a
+            # disruption the transit mode optimizer weighs this against the
+            # door-to-door Grab ride and books only the winning leg.
+            "ktm": {
+                "ticket_id": "KTM-KL110",
+                "train_number": "KLIA1630",
+                "ticket_class": "KLIA_EXPRESS",
+                "origin": "KLIA",
+                "destination": "KL Sentral",
+                "departure_time": datetime(2026, 9, 5, 16, 30, tzinfo=_MYT),
+                "passenger_name": "Aiman Hafiz",
+                "passenger_count": 1,
+            },
         },
         "ATLASKL2": {
             "passenger": {

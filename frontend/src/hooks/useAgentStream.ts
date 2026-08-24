@@ -88,8 +88,10 @@ export function useAgentStream(tripId: string): UseAgentStream {
     seenRef.current.set(key, true);
 
     // Cost-bounded autonomy: surface the human-approval request as a modal.
+    // Replayed history must NEVER re-open the modal: the paused execution it
+    // refers to may already be resolved, and approving it would 404.
     const data = evt.data as Partial<HumanApprovalRequest> | undefined;
-    if (data?.type === REQUIRES_HUMAN_APPROVAL) {
+    if (!replayed && data?.type === REQUIRES_HUMAN_APPROVAL) {
       setPendingApproval({
         type: REQUIRES_HUMAN_APPROVAL,
         penalty_amount: Number(data.penalty_amount ?? 0),
@@ -99,6 +101,11 @@ export function useAgentStream(tripId: string): UseAgentStream {
         limit: data.limit,
       });
     }
+
+    // A terminal DONE means the pipeline (including any paused negotiation)
+    // has completed; a stale approval modal from an earlier run must not
+    // linger (e.g. a re-plan auto-approved the hotel under a new budget).
+    if (evt.phase === "DONE") setPendingApproval(null);
 
     setEvents((prev) => [
       ...prev,

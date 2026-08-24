@@ -25,7 +25,7 @@ from app.models.agent_state import PassengerTripState
 from app.services.agent_engine import run_trip_agent_loop
 from app.services.atlas_service import FlightNotFoundError, atlas_service
 from app.services.environment_simulation import DISRUPTED_PNRS, replan_trip
-from app.services.traveler_prefs import update_prefs
+from app.services.traveler_prefs import get_prefs, update_prefs
 
 logger = logging.getLogger("nextleg.simulation")
 
@@ -126,6 +126,14 @@ class TravelerPrefsRequest(BaseModel):
     auto_approve_limit: float | None = Field(
         None, ge=0, description="Hotel penalty autonomy budget in MYR."
     )
+    replan: bool = Field(
+        True,
+        description=(
+            "Re-plan already-disrupted trips with the new configuration. "
+            "Sync-only clients (e.g. the dashboard pushing its panel values "
+            "on mount) pass False so no re-plan is triggered."
+        ),
+    )
 
 
 @router.post(
@@ -147,9 +155,10 @@ async def save_traveler_prefs(request: TravelerPrefsRequest) -> dict:
     )
 
     replanned: list[str] = []
-    for pnr in sorted(DISRUPTED_PNRS):
-        asyncio.create_task(replan_trip(pnr))
-        replanned.append(pnr)
+    if request.replan:
+        for pnr in sorted(DISRUPTED_PNRS):
+            asyncio.create_task(replan_trip(pnr))
+            replanned.append(pnr)
 
     logger.info(
         "Traveler prefs saved: profile=%s limit=%s replanned=%s",
@@ -161,4 +170,23 @@ async def save_traveler_prefs(request: TravelerPrefsRequest) -> dict:
         "traveler_type": prefs.traveler_type,
         "auto_approve_limit": prefs.auto_approve_limit,
         "replanned_pnrs": replanned,
+    }
+
+
+@router.get(
+    "/traveler-prefs",
+    summary="Read the current effective traveler configuration",
+)
+async def read_traveler_prefs() -> dict:
+    """Effective configuration the autonomous pipeline will apply.
+
+    Fields are ``null`` until a dashboard has pushed its Settings values; the
+    pipeline then falls back to its compiled defaults.
+    """
+
+    prefs = get_prefs()
+    return {
+        "traveler_type": prefs.traveler_type,
+        "auto_approve_limit": prefs.auto_approve_limit,
+        "replanned_pnrs": [],
     }
