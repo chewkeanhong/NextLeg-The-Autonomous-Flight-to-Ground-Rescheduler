@@ -1,0 +1,112 @@
+"""Manual trigger for the autonomous environment simulator.
+
+The background APScheduler job runs every ``SIMULATION_SCAN_INTERVAL_SECONDS``
+on its own, but demos benefit from firing a disruption on demand. This router
+exposes that capability:
+
+* ``POST /api/simulate/environment`` - force-run one environment scan now.
+  A disruption is guaranteed if any flight is still eligible (probability gate
+  bypassed), so the full agent reasoning cascade streams immediately.
+* ``GET /api/simulate/environment/status`` - inspect scheduler + disruption state.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.config import settings
+from app.services.environment_simulation import (
+    DISRUPTED_PNRS,
+    scheduler,
+    run_environment_scan,
+)
+
+logger = logging.getLogger("nextleg.simulation")
+
+router = APIRouter(prefix="/api/simulate", tags=["simulation"])
+
+
+class EnvironmentScanResponse(BaseModel):
+    """Result of a manually triggered environment scan."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "disrupted": True,
+                "pnr": "ATLASKL2",
+                "cause": "ATC ground stop issued for arrival airport",
+                "delay_minutes": 87,
+                "stream_ws": "/api/ws/trip-stream/ATLASKL2",
+            }
+        }
+    )
+
+    disrupted: bool = Field(..., description="Whether a flight was disrupted.")
+    pnr: str | None = Field(None, description="Disrupted flight's PNR.")
+    cause: str | None = Field(None, description="Selected disruption cause.")
+    delay_minutes: int | None = Field(None, description="Injected delay (min).")
+    reason: str | None = Field(
+        None, description="Why no disruption occurred, if applicable."
+    )
+    stream_ws: str | None = Field(
+        None, description="WebSocket stream for the disrupted trip."
+    )
+
+
+class EnvironmentStatusResponse(BaseModel):
+    """Snapshot of the background simulator's state."""
+
+    scheduler_running: bool
+    scan_interval_seconds: int
+    disruption_probability: float
+    disrupted_pnrs: list[str]
+
+
+@router.post(
+    "/environment",
+    response_model=EnvironmentScanResponse,
+    summary="Force-run one autonomous environment scan (demo trigger)",
+)
+async def trigger_environment_scan() -> EnvironmentScanResponse:
+    """Immediately run the environmental reasoning + agent cascade.
+
+    Bypasses the probability gate so a demo reliably produces a disruption
+    whenever any flight is still eligible. The full reasoning trace is
+    broadcast to the trip's WebSocket stream in real time.
+    """
+
+    result = await run_environment_scan(force=True)
+
+    if not result.get("disrupted"):
+        return EnvironmentScanResponse(
+            disrupted=False, reason=result.get("reason")
+        )
+
+    pnr = result["pnr"]
+    logger.info("Manual environment scan disrupted pnr=%s", pnr)
+    return EnvironmentScanResponse(
+        disrupted=True,
+        pnr=pnr,
+        cause=result.get("cause"),
+        delay_minutes=result.get("delay_minutes"),
+        stream_ws=f"/api/ws/trip-stream/{pnr}",
+    )
+
+
+@router.get(
+    "/environment/status",
+    response_model=EnvironmentStatusResponse,
+    summary="Inspect the environment simulator state",
+)
+async def environment_status() -> EnvironmentStatusResponse:
+    """Return scheduler health and which PNRs have already been disrupted."""
+
+    return EnvironmentStatusResponse(
+        scheduler_running=scheduler.running,
+        scan_interval_seconds=settings.SIMULATION_SCAN_INTERVAL_SECONDS,
+        disruption_probability=settings.SIMULATION_DISRUPTION_PROBABILITY,
+        disrupted_pnrs=sorted(DISRUPTED_PNRS),
+    )

@@ -1,0 +1,14 @@
+# NextLeg backend dependencies.
+# Pinned to compatible minimum versions; adjust as needed for your environment.
+
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.29,<1.0
+httpx>=0.27,<1.0
+pydantic>=2.6,<3.0
+
+# Async SQLAlchemy + SQLite driver for the relational DB layer.
+sqlalchemy[asyncio]>=2.0,<3.0
+aiosqlite>=0.20,<1.0
+
+# Background scheduling for the autonomous environment simulator.
+apscheduler>=3.10,<4.0

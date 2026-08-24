@@ -1,0 +1,78 @@
+"""Human-in-the-loop approval routes (cost-bounded autonomy).
+
+When the Hospitality Agent pauses because a penalty exceeds its autonomy
+budget, the dashboard surfaces a ``REQUIRES_HUMAN_APPROVAL`` event. The
+"Approve & Pay" action posts here, which releases the paused agent so it can
+finalize the hotel negotiation.
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, status
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.services.approval_gate import approval_gate
+
+router = APIRouter(prefix="/api/agent", tags=["agent-approval"])
+
+
+class ApprovePenaltyRequest(BaseModel):
+    """Human approval for a paused high-penalty negotiation."""
+
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"hotel_booking_id": 1}}
+    )
+
+    hotel_booking_id: int = Field(
+        ..., description="Hotel booking whose paused negotiation to release."
+    )
+
+
+class ApprovePenaltyResponse(BaseModel):
+    """Confirmation that the paused agent was released."""
+
+    approved: bool
+    hotel_booking_id: int
+    message: str
+
+
+@router.post(
+    "/approve-penalty",
+    response_model=ApprovePenaltyResponse,
+    summary="Approve a high penalty and resume the paused Hospitality Agent",
+)
+async def approve_penalty(request: ApprovePenaltyRequest) -> ApprovePenaltyResponse:
+    """Release the agent execution paused for this hotel booking.
+
+    Returns 404 when no negotiation is currently awaiting approval for the
+    given booking (nothing to unpause).
+    """
+
+    released = approval_gate.approve(request.hotel_booking_id)
+    if not released:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"No pending approval for hotel booking "
+                f"{request.hotel_booking_id}."
+            ),
+        )
+
+    return ApprovePenaltyResponse(
+        approved=True,
+        hotel_booking_id=request.hotel_booking_id,
+        message=(
+            "Penalty approved. The Hospitality Agent has resumed and will "
+            "finalize the late check-in negotiation with the hotel."
+        ),
+    )
+
+
+@router.get(
+    "/pending-approvals",
+    summary="List hotel bookings with paused agent executions",
+)
+async def pending_approvals() -> dict[str, list[int]]:
+    """Expose the currently paused negotiations (useful for demos/debug)."""
+
+    return {"pending_hotel_booking_ids": approval_gate.pending_ids()}

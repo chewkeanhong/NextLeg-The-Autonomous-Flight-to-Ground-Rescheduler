@@ -1,0 +1,974 @@
+"""Autonomous multi-agent decision engine for NextLeg.
+
+Three cooperating agents drive one disruption-repair loop:
+
+* :class:`DisruptionMonitorAgent` - watches the Atlas sandbox flight state and
+  decides whether a delay breaches the action threshold.
+* :class:`TransitCalculatorAgent` - turns the new arrival time into an
+  actionable ground plan (immigration + baggage buffers -> Grab pickup window
+  and earliest feasible KTM departure).
+* :class:`ExecutionOrchestratorAgent` - concurrently dispatches the reschedule
+  requests to the downstream mock APIs, with per-provider error handling and a
+  coach/bus fallback when rail rebooking is unavailable.
+
+Every step publishes a human-readable thought trace to the
+:data:`app.services.event_bus.event_bus` and records a structured
+:class:`AgentAction` in the shared :class:`PassengerTripState`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, time, timedelta, timezone
+
+import httpx
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from app.config import settings
+from app.database import async_session_factory
+from app.models.agent_state import (
+    FlightLegState,
+    GrabBookingState,
+    KTMBookingState,
+    PassengerProfile,
+    PassengerTripState,
+)
+from app.models.db_models import FlightBooking, User
+from app.models.flight import FlightStatus
+from app.services import mock_store
+from app.services.atlas_service import FlightNotFoundError, atlas_service
+from app.services.event_bus import PHASE_DONE, event_bus
+
+logger = logging.getLogger("nextleg.agents")
+
+# --- Buffer model (minutes) ------------------------------------------------
+# International arrival processing before the passenger is "ground-ready".
+_IMMIGRATION_BUFFER_MIN = 30
+# Baggage claim scales with the number of checked bags.
+_BAGGAGE_BASE_MIN = 5
+_BAGGAGE_PER_BAG_MIN = 5
+# How long a confirmed Grab pickup window stays open.
+_GRAB_WINDOW_MIN = 15
+# Travel time from the airport to the rail terminus (e.g. KL Sentral).
+_KTM_TRANSFER_MIN = 75
+
+# --- Traveler-profile-driven service selection ----------------------------
+# Premium vehicle class booked for business travelers (bypasses standard rail).
+_BUSINESS_GRAB_TIER = "EXECUTIVE"
+# Concession category applied for student travelers on rail/bus legs.
+_STUDENT_CONCESSION = "STUDENT"
+
+# --- Geographic corridor rules (context-aware night fallbacks) -------------
+# Malaysia Time (UTC+8): all service-window comparisons happen in local time.
+_MYT = timezone(timedelta(hours=8), name="MYT")
+# Demo business rule: on the KLIA -> Seremban corridor the KTM Komuter service
+# ceases operations for the night once the flight's new ETA passes this cutoff,
+# and only resumes at _RAIL_SERVICE_RESUME the next morning. The closed window
+# therefore wraps across midnight (23:30 -> 05:00).
+_KLIA_SEREMBAN_CORRIDOR = ("KUL", "Seremban")
+_RAIL_NIGHT_CUTOFF = time(23, 30)
+_RAIL_SERVICE_RESUME = time(5, 0)
+# Delays up to this many minutes still warrant a door-to-door night-fare Grab;
+# anything longer lands the passenger deep into the night, so an airport
+# transit hotel plus a next-morning transfer is the humane fallback.
+_NIGHT_GRAB_MAX_DELAY_MIN = 360
+# Next-morning pickup slot used when the passenger overnights at the airport.
+_MORNING_TRANSFER_HOUR = 7
+_MORNING_TRANSFER_MINUTE = 30
+
+
+def _to_local(dt: datetime) -> datetime:
+    """Convert an aware datetime to Malaysia Time for service-window checks."""
+
+    return dt.astimezone(_MYT)
+
+
+def _fmt_local(dt: datetime) -> str:
+    """Short HH:MM MYT label for geographic reasoning traces."""
+
+    return _to_local(dt).strftime("%H:%M MYT")
+
+
+def _rail_night_window(local_eta: datetime) -> tuple[datetime, datetime] | None:
+    """Return the closed service window containing ``local_eta``, if any.
+
+    The Komuter line shuts at 23:30 and resumes at 05:00, so the closed window
+    wraps across midnight. Comparing aware datetimes (not bare ``time`` values)
+    keeps post-midnight ETAs like 01:30 correctly inside the window.
+    """
+
+    for day_offset in (0, -1):
+        close = datetime.combine(
+            local_eta.date() + timedelta(days=day_offset),
+            _RAIL_NIGHT_CUTOFF,
+            tzinfo=_MYT,
+        )
+        resume = (close + timedelta(days=1)).replace(
+            hour=_RAIL_SERVICE_RESUME.hour, minute=_RAIL_SERVICE_RESUME.minute
+        )
+        if close <= local_eta < resume:
+            return close, resume
+    return None
+
+
+def _fmt(dt: datetime) -> str:
+    """Short local HH:MM label for thought traces."""
+
+    return dt.strftime("%H:%M")
+
+
+class TransitPlan(BaseModel):
+    """The ground plan produced by :class:`TransitCalculatorAgent`."""
+
+    ground_ready_time: datetime
+    immigration_min: int
+    baggage_min: int
+    transfer_min: int
+    grab_pickup_start: datetime
+    grab_pickup_end: datetime
+    ktm_earliest_departure: datetime
+    reasoning: str = Field("", description="Human-readable derivation summary.")
+
+    # Traveler-profile-driven decisions (set from User.traveler_type).
+    traveler_type: str = Field(
+        "standard",
+        description="Traveler profile that shaped the plan (student/business/...).",
+    )
+    concession_applied: bool = Field(
+        False,
+        description="True when a student concession fare was applied to rail/bus.",
+    )
+    ktm_concession: str | None = Field(
+        None, description="Concession category sent to the rail provider."
+    )
+    rail_bypassed: bool = Field(
+        False,
+        description="True when standard rail was skipped for a business traveler.",
+    )
+    grab_service_tier: str = Field(
+        "STANDARD",
+        description="Grab vehicle class to book (EXECUTIVE for business travelers).",
+    )
+
+    # Geographic corridor / night-service decisions.
+    rail_closed: bool = Field(
+        False,
+        description="True when the rail line has ceased operations for the night.",
+    )
+    rail_closure_reason: str = Field(
+        "", description="Human-readable explanation of the rail closure."
+    )
+    night_fallback: str | None = Field(
+        None,
+        description=(
+            "Night fallback strategy when rail is closed: NIGHT_GRAB "
+            "(door-to-door night-fare ride) or TRANSIT_HOTEL (airport hotel "
+            "plus a next-morning transfer)."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# State construction
+# ---------------------------------------------------------------------------
+
+
+async def build_trip_state(pnr: str) -> PassengerTripState:
+    """Assemble a :class:`PassengerTripState` from the sandbox for ``pnr``.
+
+    Raises:
+        FlightNotFoundError: if the PNR is unknown to the sandbox.
+    """
+
+    trip = mock_store.TRIPS.get(pnr)
+    if trip is None:
+        raise FlightNotFoundError(f"No flight found for PNR '{pnr}'.")
+
+    status = await atlas_service.get_flight_status(pnr)
+    passenger = PassengerProfile(**trip["passenger"])
+
+    flight = FlightLegState(
+        flight_number=status.flight_number,
+        pnr=status.pnr,
+        origin=trip["flight"].get("origin", ""),
+        destination=trip["flight"].get("destination", ""),
+        scheduled_arrival=status.scheduled_arrival,
+        estimated_arrival=status.estimated_arrival,
+        delay_minutes=status.delay_minutes,
+        status=status.status,
+    )
+
+    grab_state: GrabBookingState | None = None
+    if trip.get("grab"):
+        grab = trip["grab"]
+        grab_state = GrabBookingState(
+            booking_id=grab["ride_booking_id"],
+            pickup_window_start=grab["pickup_time"],
+            pickup_window_end=grab["pickup_time"] + timedelta(minutes=_GRAB_WINDOW_MIN),
+            pickup_location=grab["pickup_location"],
+        )
+
+    ktm_state: KTMBookingState | None = None
+    if trip.get("ktm"):
+        ktm = trip["ktm"]
+        ktm_state = KTMBookingState(
+            ticket_id=ktm["ticket_id"],
+            train_number=ktm["train_number"],
+            departure_time=ktm["departure_time"],
+            ticket_class=ktm["ticket_class"],
+            origin=ktm["origin"],
+            destination=ktm["destination"],
+        )
+
+    return PassengerTripState(
+        trip_id=pnr,
+        passenger=passenger,
+        flight=flight,
+        grab=grab_state,
+        ktm=ktm_state,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Agent A: Disruption monitor
+# ---------------------------------------------------------------------------
+
+
+class DisruptionMonitorAgent:
+    """Detects flight-delay threshold breaches from the Atlas sandbox."""
+
+    name = "DisruptionMonitorAgent"
+
+    def __init__(self, threshold_minutes: int | None = None) -> None:
+        self.threshold = threshold_minutes or settings.DELAY_THRESHOLD_MINUTES
+
+    async def detect(self, state: PassengerTripState) -> bool:
+        """Return ``True`` when the delay is at/above the action threshold."""
+
+        delay = state.flight.delay_minutes
+        breached = (
+            delay >= self.threshold
+            and state.flight.status is not FlightStatus.ON_TIME
+        )
+        message = (
+            f"Detected {delay} min delay on flight {state.flight.flight_number} "
+            f"(status={state.flight.status.value})."
+        )
+        await event_bus.publish(state.trip_id, self.name, "MONITOR", message,
+                                {"delay_minutes": delay, "threshold": self.threshold})
+        state.log_action(
+            self.name,
+            "EVALUATE_DELAY",
+            reasoning=(
+                f"Delay {delay} min vs threshold {self.threshold} min -> "
+                f"{'BREACH' if breached else 'within tolerance'}."
+            ),
+            data={"delay_minutes": delay, "breached": breached},
+        )
+        return breached
+
+
+# ---------------------------------------------------------------------------
+# Agent B: Transit calculator
+# ---------------------------------------------------------------------------
+
+
+class TransitCalculatorAgent:
+    """Computes the post-disruption ground plan from arrival buffers.
+
+    The plan is shaped by the traveler's profile (``User.traveler_type`` from
+    the relational DB): students get concession fares on rail/bus, business
+    travelers bypass standard rail in favor of a premium executive car.
+    """
+
+    name = "TransitCalculatorAgent"
+
+    async def calculate(
+        self,
+        state: PassengerTripState,
+        user: User | None = None,
+        traveler_type: str | None = None,
+    ) -> TransitPlan:
+        """Derive Grab pickup window and earliest KTM departure.
+
+        Args:
+            state: The trip's working memory (flight ETA, passenger, legs).
+            user: The traveler's :class:`User` record from SQLite. When
+                provided, ``traveler_type`` drives conditional service
+                selection; when absent, a standard plan is produced.
+            traveler_type: Explicit profile override (e.g. from the
+                dashboard's Settings page); wins over ``user.traveler_type``.
+        """
+
+        arrival = state.flight.estimated_arrival
+        bags = state.passenger.luggage_count
+        baggage_min = _BAGGAGE_BASE_MIN + _BAGGAGE_PER_BAG_MIN * bags
+
+        ground_ready = arrival + timedelta(
+            minutes=_IMMIGRATION_BUFFER_MIN + baggage_min
+        )
+        grab_start = ground_ready
+        grab_end = ground_ready + timedelta(minutes=_GRAB_WINDOW_MIN)
+        ktm_earliest = ground_ready + timedelta(minutes=_KTM_TRANSFER_MIN)
+
+        await event_bus.publish(
+            state.trip_id,
+            self.name,
+            "CALCULATE",
+            f"Calculating new transit window with {baggage_min}m baggage buffer "
+            f"({bags} bag(s)) + {_IMMIGRATION_BUFFER_MIN}m immigration.",
+            {"baggage_min": baggage_min, "immigration_min": _IMMIGRATION_BUFFER_MIN},
+        )
+
+        # -- Traveler-profile-driven service selection ----------------------
+        traveler_type = (
+            traveler_type or (user.traveler_type if user else "standard")
+        ).lower()
+        traveler_name = user.name if user is not None else state.passenger.name
+        concession_applied = False
+        ktm_concession: str | None = None
+        rail_bypassed = False
+        grab_service_tier = "STANDARD"
+
+        if traveler_type == "student":
+            concession_applied = True
+            ktm_concession = _STUDENT_CONCESSION
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                "Student profile detected: Applying concession fare logic - "
+                "prioritizing student concession fares on rail and bus networks.",
+                {"traveler_type": traveler_type, "concession": _STUDENT_CONCESSION},
+            )
+            state.log_action(
+                self.name,
+                "APPLY_STUDENT_CONCESSION",
+                reasoning=(
+                    f"User '{traveler_name}' is a student; rail/bus legs will be "
+                    f"booked at the {_STUDENT_CONCESSION} concession fare."
+                ),
+                data={"concession": _STUDENT_CONCESSION},
+            )
+        elif traveler_type == "business":
+            rail_bypassed = True
+            grab_service_tier = _BUSINESS_GRAB_TIER
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                "Business profile detected: Bypassing standard rail options - "
+                f"selecting premium {_BUSINESS_GRAB_TIER.title()} car for the "
+                "onward journey.",
+                {"traveler_type": traveler_type,
+                 "grab_service_tier": _BUSINESS_GRAB_TIER,
+                 "rail_bypassed": True},
+            )
+            state.log_action(
+                self.name,
+                "SELECT_BUSINESS_PREMIUM",
+                reasoning=(
+                    f"User '{traveler_name}' is a business traveler; standard "
+                    f"rail bypassed in favor of a {_BUSINESS_GRAB_TIER} Grab ride."
+                ),
+                data={"grab_service_tier": _BUSINESS_GRAB_TIER,
+                      "rail_bypassed": True},
+            )
+        else:
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                f"Standard traveler profile ({traveler_type}): no fare "
+                "concessions or premium upgrades applied.",
+                {"traveler_type": traveler_type},
+            )
+
+        # -- Geographic corridor rule: KLIA -> Seremban night cutoff --------
+        # The KTM Komuter to Seremban stops running for the night; if the new
+        # ETA lands after the cutoff we must not even attempt a rail rebooking.
+        rail_closed = False
+        rail_closure_reason = ""
+        night_fallback: str | None = None
+        delay_min = state.flight.delay_minutes
+
+        corridor_match = (
+            state.flight.destination == _KLIA_SEREMBAN_CORRIDOR[0]
+            and state.ktm is not None
+            and state.ktm.destination == _KLIA_SEREMBAN_CORRIDOR[1]
+        )
+        local_eta = _to_local(arrival)
+        closed_window = (
+            _rail_night_window(local_eta)
+            if corridor_match and not rail_bypassed
+            else None
+        )
+        if closed_window is not None:
+            window_close, window_resume = closed_window
+            rail_closed = True
+            rail_closure_reason = (
+                f"KLIA -> Seremban corridor: new ETA {_fmt_local(arrival)} falls "
+                "inside the closed service window ("
+                f"{window_close.strftime('%H:%M')} - "
+                f"{window_resume.strftime('%H:%M')} MYT); KTM Komuter has "
+                "ceased operations for the night."
+            )
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                f"Geographic rule KLIA -> Seremban: new ETA {_fmt_local(arrival)} "
+                "falls inside the closed service window ("
+                f"{window_close.strftime('%H:%M')} - "
+                f"{window_resume.strftime('%H:%M')} MYT) - KTM Komuter to "
+                "Seremban has ceased operations for the night. Cancelling the "
+                "rail rebooking attempt before it is dispatched.",
+                {"corridor": "KLIA->SEREMBAN",
+                 "local_eta": local_eta.isoformat(),
+                 "rail_night_cutoff": _RAIL_NIGHT_CUTOFF.strftime("%H:%M"),
+                 "rail_closed": True},
+            )
+            state.log_action(
+                self.name,
+                "RAIL_NIGHT_CLOSURE",
+                reasoning=rail_closure_reason,
+                data={"local_eta": local_eta.isoformat(),
+                      "delay_minutes": delay_min},
+            )
+
+            # Fallback selection is driven by the delay duration.
+            if delay_min <= _NIGHT_GRAB_MAX_DELAY_MIN:
+                night_fallback = "NIGHT_GRAB"
+                await event_bus.publish(
+                    state.trip_id,
+                    self.name,
+                    "CALCULATE",
+                    f"Delay of {delay_min} min is within the "
+                    f"{_NIGHT_GRAB_MAX_DELAY_MIN} min night-transfer window -> "
+                    "falling back to a door-to-door night-fare Grab to "
+                    "Seremban (midnight surcharge applies).",
+                    {"night_fallback": "NIGHT_GRAB",
+                     "delay_minutes": delay_min},
+                )
+            else:
+                night_fallback = "TRANSIT_HOTEL"
+                # Too late to travel: overnight at an airport transit hotel and
+                # move the onward Grab to the next morning.
+                morning = local_eta.replace(
+                    hour=_MORNING_TRANSFER_HOUR,
+                    minute=_MORNING_TRANSFER_MINUTE,
+                    second=0,
+                    microsecond=0,
+                )
+                if morning <= local_eta:
+                    morning += timedelta(days=1)
+                grab_start = morning
+                grab_end = morning + timedelta(minutes=_GRAB_WINDOW_MIN)
+                await event_bus.publish(
+                    state.trip_id,
+                    self.name,
+                    "CALCULATE",
+                    f"Delay of {delay_min} min exceeds the "
+                    f"{_NIGHT_GRAB_MAX_DELAY_MIN} min night-transfer window "
+                    f"(deep-night arrival at {_fmt_local(arrival)}) -> booking "
+                    "an airport transit hotel and moving the onward Grab to "
+                    f"{morning.strftime('%H:%M')} MYT.",
+                    {"night_fallback": "TRANSIT_HOTEL",
+                     "delay_minutes": delay_min,
+                     "morning_transfer": morning.isoformat()},
+                )
+            state.log_action(
+                self.name,
+                "NIGHT_FALLBACK_SELECTED",
+                reasoning=(
+                    f"Rail closed for the night; selected {night_fallback} "
+                    f"based on {delay_min} min delay."
+                ),
+                data={"night_fallback": night_fallback,
+                      "delay_minutes": delay_min},
+            )
+
+        await event_bus.publish(
+            state.trip_id,
+            self.name,
+            "CALCULATE",
+            f"Ground-ready at {_fmt(ground_ready)}; Grab window "
+            f"{_fmt(grab_start)}-{_fmt(grab_end)}, earliest KTM "
+            f"{_fmt(ktm_earliest)}.",
+            {
+                "ground_ready": ground_ready.isoformat(),
+                "grab_pickup_start": grab_start.isoformat(),
+                "ktm_earliest_departure": ktm_earliest.isoformat(),
+            },
+        )
+
+        reasoning = (
+            f"arrival {_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m immigration "
+            f"+ {baggage_min}m baggage => ground-ready {_fmt(ground_ready)}; "
+            f"KTM after {_KTM_TRANSFER_MIN}m transfer => {_fmt(ktm_earliest)}."
+        )
+        if concession_applied:
+            reasoning += f" Student concession ({ktm_concession}) applied to rail/bus."
+        if rail_bypassed:
+            reasoning += (
+                f" Rail bypassed for business traveler; "
+                f"{_BUSINESS_GRAB_TIER} Grab selected."
+            )
+        if rail_closed:
+            reasoning += f" {rail_closure_reason} Night fallback: {night_fallback}."
+        state.log_action(
+            self.name,
+            "COMPUTE_BUFFER",
+            reasoning=reasoning,
+            data={"ground_ready": ground_ready.isoformat()},
+        )
+
+        return TransitPlan(
+            ground_ready_time=ground_ready,
+            immigration_min=_IMMIGRATION_BUFFER_MIN,
+            baggage_min=baggage_min,
+            transfer_min=_KTM_TRANSFER_MIN,
+            grab_pickup_start=grab_start,
+            grab_pickup_end=grab_end,
+            ktm_earliest_departure=ktm_earliest,
+            reasoning=reasoning,
+            traveler_type=traveler_type,
+            concession_applied=concession_applied,
+            ktm_concession=ktm_concession,
+            rail_bypassed=rail_bypassed,
+            grab_service_tier=grab_service_tier,
+            rail_closed=rail_closed,
+            rail_closure_reason=rail_closure_reason,
+            night_fallback=night_fallback,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Agent C: Execution orchestrator
+# ---------------------------------------------------------------------------
+
+
+class ExecutionOrchestratorAgent:
+    """Concurrently dispatches reschedule requests with fallback handling."""
+
+    name = "ExecutionOrchestratorAgent"
+
+    def __init__(self, base_url: str | None = None) -> None:
+        self._base_url = (base_url or settings.INTERNAL_BASE_URL).rstrip("/")
+        self._timeout = settings.DOWNSTREAM_TIMEOUT_SECONDS
+
+    async def execute(
+        self,
+        state: PassengerTripState,
+        plan: TransitPlan,
+        *,
+        force_ktm_soldout: bool = False,
+    ) -> list[dict[str, object]]:
+        """Dispatch all applicable ground legs concurrently.
+
+        Returns a list of per-leg result dicts with keys ``provider`` and
+        ``outcome`` (one of ``OK``, ``FALLBACK``, ``BYPASSED``,
+        ``RAIL_CLOSED``, ``FAILED``).
+        """
+
+        async with httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=self._timeout,
+            # Loopback calls to our own mock provider APIs must never be
+            # routed through a system/corporate proxy (trust_env=True would
+            # honor HTTP_PROXY and break the reschedule).
+            trust_env=False,
+        ) as client:
+            tasks = []
+            bypassed: list[dict[str, object]] = []
+            if state.grab is not None:
+                tasks.append(self._exec_grab(client, state, plan))
+            if state.ktm is not None:
+                if plan.rail_closed:
+                    # Geographic night cutoff: the line is closed, so the
+                    # rebooking attempt is cancelled before it is dispatched.
+                    await event_bus.publish(
+                        state.trip_id, self.name, "EXECUTE",
+                        "Rail closed for the night: cancelling the KTM "
+                        f"rebooking for ticket {state.ktm.ticket_id}; the "
+                        f"{plan.night_fallback} fallback covers the onward "
+                        "journey instead.",
+                        {"provider": "KTM", "outcome": "RAIL_CLOSED",
+                         "reason": "night_service_cutoff",
+                         "night_fallback": plan.night_fallback},
+                    )
+                    state.log_action(
+                        self.name, "CANCEL_RAIL_REBOOKING",
+                        reasoning=(
+                            f"Night cutoff on the KLIA -> Seremban corridor; "
+                            f"ticket {state.ktm.ticket_id} not rebooked."
+                        ),
+                        data={"ticket_id": state.ktm.ticket_id,
+                              "closure_reason": plan.rail_closure_reason},
+                    )
+                    bypassed.append({"provider": "KTM", "outcome": "RAIL_CLOSED"})
+                    if plan.night_fallback == "TRANSIT_HOTEL":
+                        tasks.append(
+                            self._book_transit_hotel(client, state, plan)
+                        )
+                elif plan.rail_bypassed:
+                    # Business travelers skip standard rail entirely; the
+                    # premium executive car covers the onward journey.
+                    await event_bus.publish(
+                        state.trip_id, self.name, "EXECUTE",
+                        "Rail bypass active: skipping KTM reschedule for "
+                        f"ticket {state.ktm.ticket_id}; premium "
+                        f"{plan.grab_service_tier} car covers the onward leg.",
+                        {"provider": "KTM", "outcome": "BYPASSED",
+                         "reason": "business_traveler"},
+                    )
+                    state.log_action(
+                        self.name, "BYPASS_RAIL",
+                        reasoning=(
+                            f"Business profile: standard rail skipped; ticket "
+                            f"{state.ktm.ticket_id} left untouched."
+                        ),
+                        data={"ticket_id": state.ktm.ticket_id},
+                    )
+                    bypassed.append({"provider": "KTM", "outcome": "BYPASSED"})
+                else:
+                    tasks.append(
+                        self._exec_ktm(client, state, plan, force_ktm_soldout)
+                    )
+            results = await asyncio.gather(*tasks)
+        return [*bypassed, *results]
+
+    async def _exec_grab(
+        self,
+        client: httpx.AsyncClient,
+        state: PassengerTripState,
+        plan: TransitPlan,
+    ) -> dict[str, object]:
+        """Reschedule the Grab ride to the newly computed pickup window."""
+
+        assert state.grab is not None
+        booking_id = state.grab.booking_id
+        tier = plan.grab_service_tier
+        night_fare = plan.night_fallback == "NIGHT_GRAB"
+        payload = {
+            "ride_booking_id": booking_id,
+            "new_pickup_time": plan.grab_pickup_start.isoformat(),
+            "pickup_location": state.grab.pickup_location,
+            "passenger_name": state.passenger.name,
+            "service_tier": tier,
+            "night_fare": night_fare,
+        }
+        try:
+            resp = await client.post("/api/mock/grab/reschedule", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            start = datetime.fromisoformat(data["driver_dispatch_window_start"])
+            end = datetime.fromisoformat(data["driver_dispatch_window_end"])
+            state.grab.pickup_window_start = start
+            state.grab.pickup_window_end = end
+            mock_store.TRIPS[state.trip_id]["grab"]["pickup_time"] = start
+
+            tier_note = f" ({tier} premium tier)" if tier != "STANDARD" else ""
+            night_note = (
+                " Night-fare pricing applied (midnight surcharge)."
+                if night_fare
+                else ""
+            )
+            await event_bus.publish(
+                state.trip_id, self.name, "EXECUTE",
+                f"Rescheduling Grab to {_fmt(plan.grab_pickup_start)} for ride "
+                f"{booking_id}{tier_note}.{night_note}",
+                {"provider": "GRAB",
+                 "new_pickup": plan.grab_pickup_start.isoformat(),
+                 "service_tier": tier, "night_fare": night_fare},
+            )
+            state.log_action(
+                self.name, "RESCHEDULE_GRAB",
+                reasoning=(
+                    f"Grab pickup moved to {_fmt(start)} at {tier} tier"
+                    f"{' with night fare' if night_fare else ''}."
+                ),
+                data={"booking_id": booking_id, "raw": data},
+            )
+            return {"provider": "GRAB", "outcome": "OK"}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            await event_bus.publish(
+                state.trip_id, self.name, "ALERT",
+                f"Grab reschedule failed for {booking_id}: {exc}. Alerting passenger.",
+                {"provider": "GRAB", "error": str(exc)},
+            )
+            state.log_action(
+                self.name, "RESCHEDULE_GRAB_FAILED",
+                reasoning=f"Grab API error: {exc}",
+                data={"booking_id": booking_id},
+            )
+            return {"provider": "GRAB", "outcome": "FAILED"}
+
+    async def _exec_ktm(
+        self,
+        client: httpx.AsyncClient,
+        state: PassengerTripState,
+        plan: TransitPlan,
+        force_ktm_soldout: bool,
+    ) -> dict[str, object]:
+        """Rebook the KTM ticket, falling back to coach/bus if unavailable."""
+
+        assert state.ktm is not None
+        ticket_id = state.ktm.ticket_id
+        payload = {
+            "ticket_id": ticket_id,
+            "origin": state.ktm.origin,
+            "destination": state.ktm.destination,
+            "passenger_name": state.passenger.name,
+            "passenger_count": 1,
+            "earliest_departure": plan.ktm_earliest_departure.isoformat(),
+            "ticket_class": state.ktm.ticket_class,
+            "concession": plan.ktm_concession,
+        }
+        try:
+            if force_ktm_soldout:
+                # Simulated inventory failure to exercise the fallback path.
+                raise httpx.HTTPStatusError(
+                    "Requested class fully booked",
+                    request=httpx.Request("POST", "/api/mock/ktm/reschedule"),
+                    response=httpx.Response(409),
+                )
+
+            resp = await client.post("/api/mock/ktm/reschedule", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("status") not in {"REBOOKED", "CONFIRMED"}:
+                raise ValueError(f"Unexpected KTM status: {data.get('status')}")
+
+            new_departure = datetime.fromisoformat(data["new_departure_time"])
+            train_no = data.get("train_number", state.ktm.train_number)
+            state.ktm.departure_time = new_departure
+            state.ktm.train_number = train_no
+            mock_store.TRIPS[state.trip_id]["ktm"]["departure_time"] = new_departure
+
+            concession_note = (
+                " (student concession fare applied)"
+                if data.get("concession_applied")
+                else ""
+            )
+            await event_bus.publish(
+                state.trip_id, self.name, "EXECUTE",
+                f"Rebooking KTM to train {train_no} at {_fmt(new_departure)}"
+                f"{concession_note}.",
+                {"provider": "KTM", "train_number": train_no,
+                 "new_departure": new_departure.isoformat(),
+                 "concession_applied": bool(data.get("concession_applied"))},
+            )
+            state.log_action(
+                self.name, "REBOOK_KTM",
+                reasoning=f"Rail rebooked to {train_no} at {_fmt(new_departure)}.",
+                data={"ticket_id": ticket_id, "raw": data},
+            )
+            return {"provider": "KTM", "outcome": "OK"}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            return await self._ktm_fallback(state, plan, ticket_id, exc)
+
+    async def _ktm_fallback(
+        self,
+        state: PassengerTripState,
+        plan: TransitPlan,
+        ticket_id: str,
+        exc: Exception,
+    ) -> dict[str, object]:
+        """Fallback to an intercity coach/bus and alert the passenger."""
+
+        coach_departure = plan.ktm_earliest_departure + timedelta(minutes=30)
+        concession_note = (
+            " Student concession fare carried over to the bus network."
+            if plan.concession_applied
+            else ""
+        )
+        await event_bus.publish(
+            state.trip_id, self.name, "ALERT",
+            f"KTM ticket {ticket_id} unavailable ({exc}). Falling back to "
+            f"intercity coach at {_fmt(coach_departure)}; notifying "
+            f"{state.passenger.contact}.{concession_note}",
+            {"provider": "KTM", "fallback": "COACH_BUS",
+             "coach_departure": coach_departure.isoformat(),
+             "concession_applied": plan.concession_applied},
+        )
+        state.log_action(
+            self.name, "FALLBACK_COACH",
+            reasoning=(
+                f"Rail unavailable ({exc}); rebooked intercity coach at "
+                f"{_fmt(coach_departure)} and alerted passenger."
+            ),
+            data={"ticket_id": ticket_id, "coach_departure": coach_departure.isoformat()},
+        )
+        return {"provider": "KTM", "outcome": "FALLBACK"}
+
+
+    async def _book_transit_hotel(
+        self,
+        client: httpx.AsyncClient,
+        state: PassengerTripState,
+        plan: TransitPlan,
+    ) -> dict[str, object]:
+        """Book an airport transit hotel for a deep-night arrival."""
+
+        payload = {
+            "passenger_name": state.passenger.name,
+            "contact": state.passenger.contact,
+            "airport": "KLIA",
+            "check_in": state.flight.estimated_arrival.isoformat(),
+            "reason": plan.rail_closure_reason,
+        }
+        try:
+            resp = await client.post("/api/mock/hotel/transit-stay", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            check_in = datetime.fromisoformat(data["check_in"])
+            await event_bus.publish(
+                state.trip_id, self.name, "EXECUTE",
+                f"Airport transit hotel confirmed: {data.get('hotel_name')} "
+                f"(room {data.get('room')}) from {_fmt(check_in)}; onward "
+                f"Grab moved to {_fmt(plan.grab_pickup_start)} tomorrow.",
+                {"provider": "HOTEL", "raw": data,
+                 "morning_transfer": plan.grab_pickup_start.isoformat()},
+            )
+            state.log_action(
+                self.name, "BOOK_TRANSIT_HOTEL",
+                reasoning=(
+                    f"Deep-night arrival; overnight at {data.get('hotel_name')} "
+                    f"and onward Grab at {_fmt(plan.grab_pickup_start)}."
+                ),
+                data={"raw": data},
+            )
+            return {"provider": "HOTEL", "outcome": "OK"}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            await event_bus.publish(
+                state.trip_id, self.name, "ALERT",
+                f"Transit hotel booking failed: {exc}. Alerting passenger "
+                f"{state.passenger.contact}.",
+                {"provider": "HOTEL", "error": str(exc)},
+            )
+            state.log_action(
+                self.name, "BOOK_TRANSIT_HOTEL_FAILED",
+                reasoning=f"Transit hotel API error: {exc}",
+                data={},
+            )
+            return {"provider": "HOTEL", "outcome": "FAILED"}
+
+
+# ---------------------------------------------------------------------------
+# Event loop
+# ---------------------------------------------------------------------------
+
+
+def _derive_final_status(results: list[dict[str, object]]) -> str:
+    """Reduce per-leg outcomes into the trip's final status.
+
+    ``BYPASSED`` legs are intentional profile-driven skips (business rail
+    bypass) and ``RAIL_CLOSED`` legs are intentional night-cutoff
+    cancellations, so both count as handled rather than degraded.
+    """
+
+    if not results:
+        return "NO_ACTION"
+    outcomes = [r["outcome"] for r in results]
+    handled = [o for o in outcomes if o in {"OK", "FALLBACK", "BYPASSED", "RAIL_CLOSED"}]
+    degraded = any(o not in {"OK", "BYPASSED", "RAIL_CLOSED"} for o in outcomes)
+    if not handled:
+        return "FAILED"
+    return "HEALED" if not degraded else "PARTIAL"
+
+
+async def _load_user_for_trip(trip_id: str) -> User | None:
+    """Resolve the traveler's :class:`User` record from SQLite for ``trip_id``.
+
+    The PNR links the Atlas sandbox trip to a :class:`FlightBooking`; the
+    booking's owner supplies the ``traveler_type`` that drives profile-aware
+    planning. Returns ``None`` when no DB record matches (e.g. legacy sandbox
+    trips without a relational booking).
+    """
+
+    try:
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(User)
+                .join(FlightBooking, FlightBooking.user_id == User.id)
+                .where(FlightBooking.pnr == trip_id)
+                .limit(1)
+            )
+            return result.scalar_one_or_none()
+    except Exception as exc:  # noqa: BLE001 - planning must never crash on profile lookup
+        logger.warning("Could not load user for trip %s: %s", trip_id, exc)
+        return None
+
+
+async def run_trip_agent_loop(
+    trip_id: str,
+    *,
+    force_ktm_soldout: bool = False,
+    publish_done: bool = True,
+    traveler_type: str | None = None,
+) -> PassengerTripState:
+    """Run the full monitor -> calculate -> execute loop for one trip.
+
+    The flight state is read from the Atlas sandbox as-is; inject a delay first
+    (e.g. via the simulation endpoint) to trigger a repair. Publishes a terminal
+    ``DONE`` event so streaming clients know the trace is complete.
+
+    Args:
+        trip_id: PNR / correlation id of the trip to repair.
+        force_ktm_soldout: Exercise the coach fallback path.
+        publish_done: When ``False`` the terminal ``DONE`` event is suppressed
+            so callers that chain further agents (e.g. the hospitality handoff)
+            keep the stream open until they emit their own ``DONE``.
+    """
+
+    await event_bus.publish(
+        trip_id, "AgentEngine", "INFO",
+        f"Autonomous trip agent loop started for {trip_id}.",
+    )
+
+    state = await build_trip_state(trip_id)
+
+    # Resolve the traveler profile from SQLite so downstream agents can apply
+    # type-specific rules (student concessions, business premium tiers).
+    user = await _load_user_for_trip(trip_id)
+
+    monitor = DisruptionMonitorAgent()
+    calculator = TransitCalculatorAgent()
+    executor = ExecutionOrchestratorAgent()
+
+    breached = await monitor.detect(state)
+    if not breached:
+        state.final_status = "NO_ACTION"
+        await event_bus.publish(
+            trip_id, "AgentEngine", "INFO",
+            f"Delay within threshold; no ground rebooking required for {trip_id}.",
+        )
+        if publish_done:
+            await event_bus.publish(trip_id, "AgentEngine", PHASE_DONE,
+                                    "Trip agent loop complete.",
+                                    {"final_status": state.final_status})
+        return state
+
+    plan = await calculator.calculate(
+        state, user=user, traveler_type=traveler_type
+    )
+    results = await executor.execute(
+        state, plan, force_ktm_soldout=force_ktm_soldout
+    )
+
+    state.final_status = _derive_final_status(results)
+    state.log_action(
+        "AgentEngine", "FINALIZE",
+        reasoning=f"Repair complete with status {state.final_status}.",
+        data={"results": results},
+    )
+    if publish_done:
+        await event_bus.publish(
+            trip_id, "AgentEngine", PHASE_DONE,
+            f"Trip agent loop complete: {state.final_status}.",
+            {"final_status": state.final_status, "results": results},
+        )
+    return state
