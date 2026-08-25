@@ -4,6 +4,7 @@ import { ItineraryPanel } from "../components/ItineraryPanel";
 import { AgentEventStream } from "../components/AgentEventStream";
 import { ApprovalModal } from "../components/ApprovalModal";
 import { DisruptionModal } from "../components/DisruptionModal";
+import { TransportNoticeModal } from "../components/TransportNoticeModal";
 import { RegionClocks } from "../components/RegionClocks";
 import {
   TRAVELER_TYPE_META,
@@ -22,7 +23,13 @@ import type { Itinerary } from "../types";
  * active profile class and autonomy budget always reflect the settings page.
  */
 export function DashboardPage() {
-  const { profile } = useUser();
+  const {
+    profile,
+    setHasAcknowledgedReschedule,
+    markRescheduled,
+    transportNotice,
+    dismissTransportNotice,
+  } = useUser();
 
   // The trip id starts from config and snaps to the fetched itinerary's PNR
   // so the WebSocket always tracks the active traveler's flight.
@@ -106,7 +113,20 @@ export function DashboardPage() {
 
   const handleAcknowledge = useCallback(() => {
     if (disruption) setAcknowledgedKey(disruption.localId);
-  }, [disruption]);
+    // Global UX flag: from now on the Live Itinerary shows only the active,
+    // assigned transportation (bypassed/closed/skipped legs are filtered).
+    setHasAcknowledgedReschedule(true);
+    markRescheduled();
+  }, [disruption, setHasAcknowledgedReschedule, markRescheduled]);
+
+  // Acknowledging the Settings-triggered reschedule alert confirms the
+  // re-optimized chain: the itinerary re-enters its "rescheduled" state and
+  // the panel filters back down to the newly assigned legs.
+  const handleTransportNoticeAcknowledge = useCallback(() => {
+    dismissTransportNotice();
+    setHasAcknowledgedReschedule(true);
+    markRescheduled();
+  }, [dismissTransportNotice, setHasAcknowledgedReschedule, markRescheduled]);
 
   return (
     <div className="flex h-full flex-col">
@@ -161,6 +181,15 @@ export function DashboardPage() {
           />
         </div>
       </main>
+
+      {/* "Transportation Rescheduled" notice raised by a Settings profile
+          change. Sits below the emergency overlays (z-30 vs z-40/z-50). */}
+      {transportNotice != null && (
+        <TransportNoticeModal
+          profileLabel={transportNotice.profileLabel}
+          onAcknowledge={handleTransportNoticeAcknowledge}
+        />
+      )}
 
       {/* Emergency overlay: raised on DISRUPTION_DETECTED, live before/after. */}
       {showEmergency && (

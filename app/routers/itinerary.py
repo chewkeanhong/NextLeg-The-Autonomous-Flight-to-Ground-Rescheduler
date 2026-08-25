@@ -22,9 +22,11 @@ from app.models.schemas import (
     ItineraryHotel,
     ItineraryKtm,
     ItineraryResponse,
+    TransitSegment,
     TravelerInfo,
 )
 from app.services import mock_store
+from app.services.agent_engine import get_latest_plan
 from app.services.atlas_service import atlas_service
 
 logger = logging.getLogger("nextleg.itinerary")
@@ -115,6 +117,76 @@ async def get_itinerary(user_id: int) -> ItineraryResponse:
     grab = trip.get("grab")
     ktm = trip.get("ktm")
 
+    # Ordered, assigned ground segments. Before any repair run both original
+    # legs are listed; afterwards the latest transit plan decides which mode
+    # actually carries the traveler so the frontend receives exactly the
+    # active chain: ONE Executive Grab segment for business travelers, or
+    # TWO segments (KTM train + last-mile standard Grab) for students. The
+    # hotel ETA is the arrival_time of the final segment.
+    plan = get_latest_plan(pnr)
+    hotel_name = hotel.hotel_name if hotel is not None else ""
+    ground_legs: list[TransitSegment] = []
+    if grab and not (
+        plan is not None and plan.mode_optimized and plan.selected_mode == "KTM"
+    ):
+        tier = plan.grab_service_tier if plan is not None else "STANDARD"
+        tier_label = {"EXECUTIVE": "Executive", "STANDARD": "Standard"}.get(
+            tier, tier
+        )
+        ground_legs.append(
+            TransitSegment(
+                mode="GRAB",
+                origin=grab["pickup_location"],
+                destination=hotel_name,
+                time=grab["pickup_time"],
+                arrival_time=plan.hotel_eta if plan is not None else None,
+                service_tier=tier,
+                detail=f"{tier_label} Grab - door-to-door airport pickup",
+            )
+        )
+    if (
+        ktm
+        and not (
+            plan is not None and plan.mode_optimized and plan.selected_mode == "GRAB"
+        )
+        and not (
+            plan is not None and (plan.rail_bypassed or plan.rail_closed)
+        )
+    ):
+        concession_note = (
+            " - student concession fare"
+            if plan is not None and plan.concession_applied
+            else ""
+        )
+        ground_legs.append(
+            TransitSegment(
+                mode="KTM",
+                origin=ktm["origin"],
+                destination=ktm["destination"],
+                time=ktm["departure_time"],
+                arrival_time=plan.rail_arrival_time if plan is not None else None,
+                service_tier=ktm["ticket_class"],
+                detail=f"Train {ktm['train_number']}{concession_note}",
+            )
+        )
+    if plan is not None and plan.last_mile is not None:
+        last_mile = plan.last_mile
+        ground_legs.append(
+            TransitSegment(
+                mode=last_mile.provider,
+                origin=last_mile.origin,
+                destination=last_mile.destination,
+                time=last_mile.pickup_time,
+                arrival_time=plan.hotel_eta,
+                service_tier=last_mile.service_tier,
+                detail=(
+                    f"{last_mile.service_tier.title()} Grab - last-mile "
+                    "connection appended by the transit agents"
+                ),
+                last_mile=True,
+            )
+        )
+
     return ItineraryResponse(
         traveler=TravelerInfo(
             id=user.id,
@@ -156,4 +228,5 @@ async def get_itinerary(user_id: int) -> ItineraryResponse:
             if hotel
             else None
         ),
+        ground_legs=ground_legs,
     )

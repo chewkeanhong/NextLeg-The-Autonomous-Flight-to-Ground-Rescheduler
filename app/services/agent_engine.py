@@ -63,26 +63,57 @@ _GRAB_FARE_BY_TIER: dict[str, float] = {
     "STANDARD": 68.0,
     "XL": 85.0,
     "EXECUTIVE": 98.0,
+    "GrabFamily (6-Seater)": 92.0,
 }
-# Spacious vehicle class booked for family travelers.
-_FAMILY_GRAB_TIER = "XL"
+# Families travel with kids + luggage: a 6-seater GrabFamily vehicle is
+# requested instead of the standard sedan.
+_FAMILY_GRAB_TIER = "GrabFamily (6-Seater)"
+# Families move slower through the airport (kids + luggage), so their
+# airport transit buffer is extended by this many minutes.
+_FAMILY_AIRPORT_TRANSFER_BUFFER_MIN = 20
 # Rail ride duration + station-to-hotel last mile per route (demo model).
 _RAIL_RIDE_MIN_BY_ROUTE = {("KL Sentral", "Seremban"): 140}
 _RAIL_RIDE_MIN_DEFAULT = 30
 _RAIL_LASTMILE_MIN_BY_ROUTE = {("KL Sentral", "Seremban"): 15}
 _RAIL_LASTMILE_MIN_DEFAULT = 25
+# Buffer between the train arriving at the station and the last-mile Grab
+# pickup (alighting + walk to the ride-hailing point).
+_LAST_MILE_ALIGHT_BUFFER_MIN = 5
 # Full-fare airport rail ticket (MYR); concessions discount it per profile.
 _RAIL_FARE_MYR = 65.0
-_RAIL_FARE_FACTOR_BY_PROFILE = {"student": 0.4, "family_trip": 0.8}
+_RAIL_FARE_FACTOR_BY_PROFILE = {"student": 0.4, "family": 0.8}
 # Families price every extra transfer (luggage + kids), so rail needs a
-# bigger cost advantage before it wins for a family_trip profile.
+# bigger cost advantage before it wins for a family profile.
 _FAMILY_RAIL_TRANSFER_PENALTY_MYR = 40.0
+# Students prioritize cheap concession rail/bus over door-to-door speed: a
+# student accepts up to this much extra total cost to stay on the
+# concession rail network (so the student chain is train + last-mile Grab).
+_STUDENT_RAIL_PREFERENCE_MYR = 40.0
 
 # --- Traveler-profile-driven service selection ----------------------------
 # Premium vehicle class booked for business travelers (bypasses standard rail).
 _BUSINESS_GRAB_TIER = "EXECUTIVE"
 # Concession category applied for student travelers on rail/bus legs.
 _STUDENT_CONCESSION = "STUDENT"
+
+# Canonical traveler personas driving the routing rules; legacy aliases
+# (earlier seed values / frontend profile keys) normalize onto these four.
+_TRAVELER_TYPE_ALIASES: dict[str, str] = {
+    "leisure": "leisure",
+    "standard": "leisure",
+    "standard_leisure": "leisure",
+    "business": "business",
+    "business_executive": "business",
+    "student": "student",
+    "family": "family",
+    "family_trip": "family",
+}
+
+
+def _normalize_traveler_type(raw: str | None) -> str:
+    """Map a raw traveler_type (DB value or Settings override) to a persona."""
+
+    return _TRAVELER_TYPE_ALIASES.get((raw or "").strip().lower(), "leisure")
 
 # --- Geographic corridor rules (context-aware night fallbacks) -------------
 # Malaysia Time (UTC+8): all service-window comparisons happen in local time.
@@ -157,6 +188,23 @@ def _next_hourly_slot(earliest: datetime) -> datetime:
     )
 
 
+class LastMileSegment(BaseModel):
+    """Station -> hotel connection appended whenever the rail leg is assigned.
+
+    The routing engine never leaves a rail passenger stranded at the station:
+    the TransitCalculatorAgent appends a standard Grab ride from the rail
+    arrival station (e.g. KL Sentral) to the destination hotel.
+    """
+
+    provider: str = Field("GRAB", description="Last-mile provider (ride-hailing).")
+    service_tier: str = Field("STANDARD", description="Vehicle class to book.")
+    origin: str = Field(..., description="Rail arrival station, e.g. KL Sentral.")
+    destination: str = Field(..., description="Destination hotel name.")
+    pickup_time: datetime = Field(
+        ..., description="Pickup time: train arrival + alighting buffer."
+    )
+
+
 class TransitPlan(BaseModel):
     """The ground plan produced by :class:`TransitCalculatorAgent`."""
 
@@ -171,8 +219,18 @@ class TransitPlan(BaseModel):
 
     # Traveler-profile-driven decisions (set from User.traveler_type).
     traveler_type: str = Field(
-        "standard",
-        description="Traveler profile that shaped the plan (student/business/...).",
+        "leisure",
+        description=(
+            "Canonical traveler persona that shaped the plan: leisure | "
+            "business | student | family."
+        ),
+    )
+    airport_transfer_buffer_min: int = Field(
+        0,
+        description=(
+            "Extra airport transit buffer applied to the family persona "
+            "(slower movement with kids and luggage)."
+        ),
     )
     concession_applied: bool = Field(
         False,
@@ -216,6 +274,52 @@ class TransitPlan(BaseModel):
         False,
         description="True when Grab and KTM were compared and one was chosen.",
     )
+
+    # Last-mile connection appended whenever the KTM train is assigned.
+    last_mile: LastMileSegment | None = Field(
+        None,
+        description=(
+            "Station -> hotel Grab connection appended because the rail "
+            "leg was assigned (passengers are never stranded at the station)."
+        ),
+    )
+
+    # Sequential hotel arrival projection. The hotel ETA is NEVER the
+    # original check-in plus the flight delay: it is walked leg-by-leg as
+    # new flight arrival + immigration buffer + total ground transit.
+    hotel_eta: datetime | None = Field(
+        None,
+        description=(
+            "Projected hotel arrival computed sequentially: new flight "
+            "arrival + immigration buffer + total ground transit duration. "
+            "For a rail chain this is the arrival of the final (last-mile) "
+            "segment."
+        ),
+    )
+    total_ground_min: int | None = Field(
+        None,
+        description=(
+            "Total ground transit duration (minutes) between flight "
+            "arrival and the hotel, excluding the 30-minute immigration "
+            "buffer. The HospitalityAgent rebuilds the hotel ETA as "
+            "arrival + 30m + this value."
+        ),
+    )
+    rail_arrival_time: datetime | None = Field(
+        None,
+        description="Train arrival at the rail station when KTM is assigned.",
+    )
+
+
+# Latest computed plan per trip id, so API layers (e.g. the itinerary
+# endpoint) can expose assigned segments such as the last-mile connection.
+_LATEST_PLANS: dict[str, TransitPlan] = {}
+
+
+def get_latest_plan(trip_id: str) -> TransitPlan | None:
+    """Return the most recent :class:`TransitPlan` computed for ``trip_id``."""
+
+    return _LATEST_PLANS.get(trip_id)
 
 
 # ---------------------------------------------------------------------------
@@ -358,11 +462,23 @@ class TransitCalculatorAgent:
         bags = state.passenger.luggage_count
         baggage_min = _BAGGAGE_BASE_MIN + _BAGGAGE_PER_BAG_MIN * bags
 
+        # Normalize the persona up-front: the family profile moves slower
+        # through the airport, so its extra transit buffer shifts every
+        # pickup / boarding time computed below.
+        traveler_type = _normalize_traveler_type(
+            traveler_type or (user.traveler_type if user else None)
+        )
+        family_buffer_min = (
+            _FAMILY_AIRPORT_TRANSFER_BUFFER_MIN
+            if traveler_type == "family"
+            else 0
+        )
+
         ground_ready = arrival + timedelta(
             minutes=_IMMIGRATION_BUFFER_MIN + baggage_min
         )
-        grab_start = ground_ready
-        grab_end = ground_ready + timedelta(minutes=_GRAB_WINDOW_MIN)
+        grab_start = ground_ready + timedelta(minutes=family_buffer_min)
+        grab_end = grab_start + timedelta(minutes=_GRAB_WINDOW_MIN)
         # Rail access time depends on where the rail leg boards: an airport
         # station (KLIA) is a short platform walk, while a city terminus
         # first requires a transfer from the arrivals hall.
@@ -370,7 +486,8 @@ class TransitCalculatorAgent:
             state.ktm.origin if state.ktm is not None else "",
             _RAIL_ACCESS_MIN_DEFAULT,
         )
-        ktm_earliest = ground_ready + timedelta(minutes=rail_access_min)
+        transfer_min = rail_access_min + family_buffer_min
+        ktm_earliest = ground_ready + timedelta(minutes=transfer_min)
 
         await event_bus.publish(
             state.trip_id,
@@ -382,9 +499,6 @@ class TransitCalculatorAgent:
         )
 
         # -- Traveler-profile-driven service selection ----------------------
-        traveler_type = (
-            traveler_type or (user.traveler_type if user else "standard")
-        ).lower()
         traveler_name = user.name if user is not None else state.passenger.name
         concession_applied = False
         ktm_concession: str | None = None
@@ -435,35 +549,41 @@ class TransitCalculatorAgent:
                 data={"grab_service_tier": _BUSINESS_GRAB_TIER,
                       "rail_bypassed": True},
             )
-        elif traveler_type == "family_trip":
+        elif traveler_type == "family":
             grab_service_tier = _FAMILY_GRAB_TIER
             await event_bus.publish(
                 state.trip_id,
                 self.name,
                 "CALCULATE",
-                "Family profile detected: Selecting a spacious "
-                f"{_FAMILY_GRAB_TIER} ride class and favoring door-to-door "
-                "legs to minimize transfers with luggage.",
+                "Family profile detected: Requesting a "
+                f"{_FAMILY_GRAB_TIER} vehicle instead of a standard sedan "
+                f"and adding {_FAMILY_AIRPORT_TRANSFER_BUFFER_MIN} min to "
+                "the airport transit buffer (slower movement with kids and "
+                "luggage).",
                 {"traveler_type": traveler_type,
-                 "grab_service_tier": _FAMILY_GRAB_TIER},
+                 "grab_service_tier": _FAMILY_GRAB_TIER,
+                 "airport_transfer_buffer_min": family_buffer_min},
             )
             state.log_action(
                 self.name,
                 "SELECT_FAMILY_SPACIOUS",
                 reasoning=(
                     f"User '{traveler_name}' travels as a family; "
-                    f"{_FAMILY_GRAB_TIER} ride tier preferred, transfers "
-                    "minimized."
+                    f"{_FAMILY_GRAB_TIER} vehicle requested and airport "
+                    f"transit buffer extended by {family_buffer_min} min "
+                    "(slower movement)."
                 ),
-                data={"grab_service_tier": _FAMILY_GRAB_TIER},
+                data={"grab_service_tier": _FAMILY_GRAB_TIER,
+                      "airport_transfer_buffer_min": family_buffer_min},
             )
-        else:
+        else:  # leisure: the baseline persona
             await event_bus.publish(
                 state.trip_id,
                 self.name,
                 "CALCULATE",
-                f"Standard traveler profile ({traveler_type}): no fare "
-                "concessions or premium upgrades applied.",
+                "Leisure traveler profile (baseline): standard Grab sedan "
+                "or the default rail option; no fare concessions or premium "
+                "upgrades applied.",
                 {"traveler_type": traveler_type},
             )
 
@@ -592,6 +712,135 @@ class TransitCalculatorAgent:
                 ktm_earliest=ktm_earliest,
             )
 
+        # -- Last-mile connection: never strand a rail passenger ------------
+        # Whenever the KTM train is the assigned onward mode, append a
+        # standard Grab leg from the rail arrival station (e.g. KL Sentral)
+        # to the hotel so the journey stays door-to-door.
+        last_mile: LastMileSegment | None = None
+        rail_arrival_time: datetime | None = None
+        if mode_optimized and selected_mode == "KTM" and state.ktm is not None:
+            route = (state.ktm.origin, state.ktm.destination)
+            rail_departure = _next_hourly_slot(ktm_earliest)
+            rail_arrival_time = rail_departure + timedelta(
+                minutes=_RAIL_RIDE_MIN_BY_ROUTE.get(route, _RAIL_RIDE_MIN_DEFAULT)
+            )
+            last_mile_pickup = rail_arrival_time + timedelta(
+                minutes=_LAST_MILE_ALIGHT_BUFFER_MIN
+            )
+            hotel_name = hotel.hotel_name if hotel is not None else "the hotel"
+            last_mile = LastMileSegment(
+                origin=state.ktm.destination,
+                destination=hotel_name,
+                pickup_time=last_mile_pickup,
+            )
+            if traveler_type == "student":
+                last_mile_message = (
+                    "Student profile: Added last-mile Grab connection from "
+                    f"{last_mile.origin} to {hotel_name} at "
+                    f"{_fmt(last_mile_pickup)} - concession rail passengers "
+                    "are never left stranded at the station."
+                )
+            else:
+                last_mile_message = (
+                    f"Added last-mile Grab connection from {last_mile.origin} "
+                    f"to {hotel_name} at {_fmt(last_mile_pickup)} - rail "
+                    "passengers are always driven the final stretch to the "
+                    "hotel."
+                )
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                last_mile_message,
+                {"last_mile": True,
+                 "provider": last_mile.provider,
+                 "service_tier": last_mile.service_tier,
+                 "origin": last_mile.origin,
+                 "destination": last_mile.destination,
+                 "pickup_time": last_mile_pickup.isoformat()},
+            )
+            state.log_action(
+                self.name,
+                "APPEND_LAST_MILE_GRAB",
+                reasoning=(
+                    f"KTM assigned to {last_mile.origin}; appended a "
+                    f"{last_mile.service_tier} Grab from {last_mile.origin} "
+                    f"to {hotel_name} at {_fmt(last_mile_pickup)} "
+                    "(train arrival + alighting buffer)."
+                ),
+                data={"origin": last_mile.origin,
+                      "destination": last_mile.destination,
+                      "pickup_time": last_mile_pickup.isoformat()},
+            )
+
+        # -- Sequential hotel ETA -------------------------------------------
+        # Never add the flight delay onto the original check-in time. The
+        # hotel arrival is walked leg-by-leg from the new flight arrival:
+        # flight arrival + 30m immigration + total ground transit duration
+        # (the HospitalityAgent rebuilds the same chain for the penalty).
+        hotel_eta: datetime | None = None
+        if last_mile is not None and state.ktm is not None:
+            # Rail assigned: the hotel ETA is the arrival of the final
+            # (last-mile) segment, not the flight ETA plus the delay.
+            route = (state.ktm.origin, state.ktm.destination)
+            hotel_eta = last_mile.pickup_time + timedelta(
+                minutes=_RAIL_LASTMILE_MIN_BY_ROUTE.get(
+                    route, _RAIL_LASTMILE_MIN_DEFAULT
+                )
+            )
+        elif hotel is not None:
+            # Door-to-door Grab: the airport->hotel drive is the originally
+            # planned ground chain minus the immigration + baggage buffers
+            # that are already baked into the pickup time above.
+            planned_ground = (
+                hotel.original_check_in - state.flight.scheduled_arrival
+            )
+            drive_min = max(
+                int(
+                    (
+                        planned_ground
+                        - timedelta(
+                            minutes=_IMMIGRATION_BUFFER_MIN + baggage_min
+                        )
+                    ).total_seconds()
+                    // 60
+                ),
+                15,
+            )
+            hotel_eta = grab_start + timedelta(minutes=drive_min)
+
+        total_ground_min: int | None = None
+        if hotel_eta is not None:
+            total_ground_min = (
+                int((hotel_eta - arrival).total_seconds() // 60)
+                - _IMMIGRATION_BUFFER_MIN
+            )
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                "Sequential hotel ETA projection: new flight arrival "
+                f"{_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m immigration "
+                f"+ {total_ground_min}m total ground transit => expected at "
+                f"the hotel {_fmt(hotel_eta)} (delay is NOT added to the "
+                "original check-in).",
+                {"hotel_eta": hotel_eta.isoformat(),
+                 "total_ground_min": total_ground_min,
+                 "immigration_min": _IMMIGRATION_BUFFER_MIN},
+            )
+            state.log_action(
+                self.name,
+                "PROJECT_HOTEL_ETA",
+                reasoning=(
+                    f"Hotel ETA computed sequentially: arrival "
+                    f"{_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m "
+                    f"immigration + {total_ground_min}m ground transit => "
+                    f"{_fmt(hotel_eta)}."
+                ),
+                data={"hotel_eta": hotel_eta.isoformat(),
+                      "total_ground_min": total_ground_min},
+            )
+
         await event_bus.publish(
             state.trip_id,
             self.name,
@@ -609,8 +858,13 @@ class TransitCalculatorAgent:
         reasoning = (
             f"arrival {_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m immigration "
             f"+ {baggage_min}m baggage => ground-ready {_fmt(ground_ready)}; "
-            f"KTM after {rail_access_min}m transfer => {_fmt(ktm_earliest)}."
+            f"KTM after {transfer_min}m transfer => {_fmt(ktm_earliest)}."
         )
+        if family_buffer_min:
+            reasoning += (
+                f" Family airport transit buffer +{family_buffer_min}m "
+                "(slower movement) applied to Grab pickup and KTM boarding."
+            )
         if concession_applied:
             reasoning += f" Student concession ({ktm_concession}) applied to rail/bus."
         if rail_bypassed:
@@ -622,6 +876,17 @@ class TransitCalculatorAgent:
             reasoning += f" {rail_closure_reason} Night fallback: {night_fallback}."
         if mode_optimized:
             reasoning += f" Mode optimizer selected {selected_mode}."
+        if last_mile is not None:
+            reasoning += (
+                f" Last-mile Grab appended: {last_mile.origin} -> "
+                f"{last_mile.destination} at {_fmt(last_mile.pickup_time)}."
+            )
+        if hotel_eta is not None:
+            reasoning += (
+                f" Hotel ETA (sequential): arrival + "
+                f"{_IMMIGRATION_BUFFER_MIN}m immigration + "
+                f"{total_ground_min}m ground transit => {_fmt(hotel_eta)}."
+            )
         state.log_action(
             self.name,
             "COMPUTE_BUFFER",
@@ -629,16 +894,17 @@ class TransitCalculatorAgent:
             data={"ground_ready": ground_ready.isoformat()},
         )
 
-        return TransitPlan(
+        plan = TransitPlan(
             ground_ready_time=ground_ready,
             immigration_min=_IMMIGRATION_BUFFER_MIN,
             baggage_min=baggage_min,
-            transfer_min=rail_access_min,
+            transfer_min=transfer_min,
             grab_pickup_start=grab_start,
             grab_pickup_end=grab_end,
             ktm_earliest_departure=ktm_earliest,
             reasoning=reasoning,
             traveler_type=traveler_type,
+            airport_transfer_buffer_min=family_buffer_min,
             concession_applied=concession_applied,
             ktm_concession=ktm_concession,
             rail_bypassed=rail_bypassed,
@@ -648,7 +914,13 @@ class TransitCalculatorAgent:
             night_fallback=night_fallback,
             selected_mode=selected_mode,
             mode_optimized=mode_optimized,
+            last_mile=last_mile,
+            hotel_eta=hotel_eta,
+            total_ground_min=total_ground_min,
+            rail_arrival_time=rail_arrival_time,
         )
+        _LATEST_PLANS[state.trip_id] = plan
+        return plan
 
     async def _optimize_mode(
         self,
@@ -709,8 +981,21 @@ class TransitCalculatorAgent:
 
         grab_score = grab_fare + grab_penalty
         rail_score = rail_fare + rail_penalty
-        if traveler_type == "family_trip":
+        profile_note = ""
+        if traveler_type == "family":
             rail_score += _FAMILY_RAIL_TRANSFER_PENALTY_MYR
+            profile_note = (
+                f" Family rail transfer penalty MYR "
+                f"{_FAMILY_RAIL_TRANSFER_PENALTY_MYR:.2f} included."
+            )
+        if traveler_type == "student":
+            # Students prioritize concession rail/bus over speed: they accept
+            # a longer journey to keep the concession fare.
+            rail_score -= _STUDENT_RAIL_PREFERENCE_MYR
+            profile_note = (
+                f" Student concession preference MYR "
+                f"{_STUDENT_RAIL_PREFERENCE_MYR:.2f} applied to rail."
+            )
 
         selected = "KTM" if rail_score < grab_score else "GRAB"
         selected_score = rail_score if selected == "KTM" else grab_score
@@ -742,7 +1027,7 @@ class TransitCalculatorAgent:
             f"Mode optimizer decision: {selected} minimizes the total "
             f"disruption cost (MYR {selected_score:.2f} vs MYR "
             f"{other_score:.2f}) for the {traveler_type} profile - only the "
-            f"{selected} leg will be rebooked.",
+            f"{selected} leg will be rebooked.{profile_note}",
             {
                 "selected_mode": selected,
                 "grab_total_myr": grab_score,

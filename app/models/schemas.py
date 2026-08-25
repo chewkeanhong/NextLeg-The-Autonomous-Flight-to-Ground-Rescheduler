@@ -26,6 +26,15 @@ class NegotiationOutcome(str, Enum):
     REJECTED = "REJECTED"
 
 
+class TravelerType(str, Enum):
+    """The four traveler demographics driving the agent routing logic."""
+
+    LEISURE = "leisure"
+    BUSINESS = "business"
+    STUDENT = "student"
+    FAMILY = "family"
+
+
 # ---------------------------------------------------------------------------
 # Request schemas
 # ---------------------------------------------------------------------------
@@ -154,8 +163,8 @@ class TransitHotelRequest(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "example": {
-                "passenger_name": "Priya Nair",
-                "contact": "priya.nair@student.um.edu.my",
+                "passenger_name": "Aiman Hafiz",
+                "contact": "aiman.hafiz@corpmail.my",
                 "airport": "KLIA",
                 "check_in": "2026-09-06T01:30:00+08:00",
                 "reason": "KTM Komuter ceased operations for the night.",
@@ -195,8 +204,12 @@ class TravelerInfo(BaseModel):
     id: int
     name: str
     contact_email: str
-    traveler_type: str = Field(
-        ..., description="business | student | leisure"
+    traveler_type: TravelerType | str = Field(
+        ...,
+        description=(
+            "Canonical persona: leisure | business | student | family "
+            "(legacy aliases are accepted and normalized by the agents)."
+        ),
     )
 
 
@@ -233,6 +246,47 @@ class ItineraryKtm(BaseModel):
     departure_time: datetime
 
 
+class TransitSegment(BaseModel):
+    """One ordered ground-transit segment of the KLIA -> hotel journey.
+
+    Ground transit is returned as an array of these segments
+    (``ground_legs: list[TransitSegment]``):
+
+    * ``business`` traveler -> ONE segment: the Executive Grab
+      (KLIA -> Hotel).
+    * ``student`` traveler -> TWO segments: the KTM train
+      (KLIA/KL Sentral -> station) AND the standard last-mile Grab
+      (station -> Hotel); the hotel ETA is the arrival of the second
+      segment.
+    """
+
+    mode: str = Field(..., description="GRAB | KTM.")
+    origin: str = Field(..., description="Segment start (pickup point/station).")
+    destination: str = Field(..., description="Segment end (station/hotel).")
+    time: datetime = Field(
+        ..., description="Pickup time (Grab) or departure time (rail)."
+    )
+    arrival_time: Optional[datetime] = Field(
+        None,
+        description=(
+            "Projected arrival at this segment's destination. On the final "
+            "segment this equals the sequentially computed hotel ETA."
+        ),
+    )
+    service_tier: str = Field(
+        "",
+        description=(
+            "Vehicle/service class: EXECUTIVE for business Grab rides, "
+            "STANDARD for last-mile rides, ticket class for rail."
+        ),
+    )
+    detail: str = Field("", description="Human-readable note for the segment.")
+    last_mile: bool = Field(
+        False,
+        description="True for the appended station -> hotel connection.",
+    )
+
+
 class ItineraryHotel(BaseModel):
     """Accommodation reservation with its late-arrival penalty rules."""
 
@@ -258,3 +312,12 @@ class ItineraryResponse(BaseModel):
     grab: Optional[ItineraryGrab] = None
     ktm: Optional[ItineraryKtm] = None
     hotel: Optional[ItineraryHotel] = None
+    ground_legs: list[TransitSegment] = Field(
+        default_factory=list,
+        description=(
+            "Assigned ground-transit segments in journey order: one "
+            "Executive Grab segment for business travelers, or the KTM "
+            "train plus a last-mile standard Grab for students. The hotel "
+            "ETA is the arrival_time of the final segment."
+        ),
+    )

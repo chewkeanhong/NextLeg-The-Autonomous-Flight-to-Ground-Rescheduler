@@ -29,7 +29,13 @@ const TRAVELER_TYPE_ORDER: TravelerType[] = [
  * the live dashboard reads the same context, so changes apply immediately.
  */
 export function SettingsPage() {
-  const { profile, saveProfile } = useUser();
+  const {
+    profile,
+    saveProfile,
+    raiseTransportNotice,
+    setHasAcknowledgedReschedule,
+    isRescheduled,
+  } = useUser();
 
   // Local draft state so the form only commits on "Save Configuration".
   const [travelerType, setTravelerType] = useState<TravelerType>(
@@ -45,7 +51,19 @@ export function SettingsPage() {
     autoApproveLimit !== profile.autoApproveLimit;
 
   const handleSave = useCallback(async () => {
+    // A profile-class change resets the reschedule lifecycle: the itinerary
+    // leaves its acknowledged "rescheduled" state so the new persona's legs
+    // render unfiltered, and — only when a reschedule had already happened —
+    // the dashboard's "Transportation Rescheduled" alert is re-armed.
+    const profileChanged = travelerType !== profile.travelerType;
+    const wasRescheduled = isRescheduled;
     saveProfile({ travelerType, autoApproveLimit });
+    if (profileChanged) {
+      setHasAcknowledgedReschedule(false);
+      if (wasRescheduled) {
+        raiseTransportNotice(TRAVELER_TYPE_META[travelerType].label);
+      }
+    }
     // Push the configuration to the backend so the autonomous pipeline
     // (transit tiers + hotel autonomy budget) honors it; disrupted trips
     // are re-planned and the dashboard raises a fresh disruption overlay.
@@ -62,7 +80,15 @@ export function SettingsPage() {
     } catch {
       setToast("Saved locally, but the backend is unreachable.");
     }
-  }, [saveProfile, travelerType, autoApproveLimit]);
+  }, [
+    saveProfile,
+    profile.travelerType,
+    travelerType,
+    autoApproveLimit,
+    raiseTransportNotice,
+    setHasAcknowledgedReschedule,
+    isRescheduled,
+  ]);
 
   const activeMeta = TRAVELER_TYPE_META[travelerType];
 

@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 
@@ -84,10 +85,37 @@ export interface UserProfile {
   autoApproveLimit: number;
 }
 
+/** Pending "Transportation Rescheduled" notice raised by a Settings save. */
+export interface TransportNotice {
+  /** Monotonic id so every new save re-arms the dashboard modal. */
+  id: number;
+  /** Display label of the newly saved traveler profile. */
+  profileLabel: string;
+}
+
 interface UserContextValue {
   profile: UserProfile;
   /** Replace the active configuration (persisted to localStorage). */
   saveProfile: (next: UserProfile) => void;
+  /**
+   * True once the traveler clicked "Acknowledge" on the disruption modal
+   * (session-only). The Live Itinerary then shows only the active, assigned
+   * transportation instead of bypassed/closed/skipped candidates.
+   */
+  hasAcknowledgedReschedule: boolean;
+  setHasAcknowledgedReschedule: (value: boolean) => void;
+  /**
+   * True once the itinerary has been rescheduled by the agents — set when
+   * the disruption or the profile-change reschedule notice is acknowledged.
+   * A profile change in Settings resets it together with the acknowledgement
+   * flag, so the new persona's legs render unfiltered again.
+   */
+  isRescheduled: boolean;
+  markRescheduled: () => void;
+  /** Notice pending on the dashboard after a profile change in Settings. */
+  transportNotice: TransportNotice | null;
+  raiseTransportNotice: (profileLabel: string) => void;
+  dismissTransportNotice: () => void;
 }
 
 export const DEFAULT_PROFILE: UserProfile = {
@@ -129,6 +157,14 @@ const UserContext = createContext<UserContextValue | null>(null);
 /** Provides the active traveler's profile to every route. */
 export function UserProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<UserProfile>(loadStoredProfile);
+  // Session-only UX state: acknowledgement flag + pending reschedule notice.
+  const [hasAcknowledgedReschedule, setHasAcknowledgedReschedule] =
+    useState(false);
+  const [isRescheduled, setIsRescheduled] = useState(false);
+  const [transportNotice, setTransportNotice] = useState<TransportNotice | null>(
+    null
+  );
+  const noticeSeq = useRef(0);
 
   // Persist configuration so a page reload keeps the traveler's choices.
   useEffect(() => {
@@ -141,9 +177,39 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
   const saveProfile = useCallback((next: UserProfile) => setProfile(next), []);
 
+  const markRescheduled = useCallback(() => setIsRescheduled(true), []);
+
+  const raiseTransportNotice = useCallback((profileLabel: string) => {
+    noticeSeq.current += 1;
+    setTransportNotice({ id: noticeSeq.current, profileLabel });
+  }, []);
+  const dismissTransportNotice = useCallback(
+    () => setTransportNotice(null),
+    []
+  );
+
   const value = useMemo(
-    () => ({ profile, saveProfile }),
-    [profile, saveProfile]
+    () => ({
+      profile,
+      saveProfile,
+      hasAcknowledgedReschedule,
+      setHasAcknowledgedReschedule,
+      isRescheduled,
+      markRescheduled,
+      transportNotice,
+      raiseTransportNotice,
+      dismissTransportNotice,
+    }),
+    [
+      profile,
+      saveProfile,
+      hasAcknowledgedReschedule,
+      isRescheduled,
+      markRescheduled,
+      transportNotice,
+      raiseTransportNotice,
+      dismissTransportNotice,
+    ]
   );
 
   return <UserContext.Provider value={value}>{children}</UserContext.Provider>;

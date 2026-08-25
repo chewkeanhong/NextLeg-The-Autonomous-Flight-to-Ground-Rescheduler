@@ -52,7 +52,7 @@ if ($Reinstall -or -not (Test-Path (Join-Path $frontend "node_modules"))) {
 # --- 3. Launch both servers, each in its own window ------------------------
 # Every launch starts from the pristine seeded schedule so the autonomous
 # first disruption (~30s in) always has an on-time watched flight to disrupt.
-Write-Host "[db] Reseeding demo database (fresh on-time schedule)..." -ForegroundColor Green
+Write-Host "[db] Reseeding demo database (single traveler: Aiman Hafiz / ATLASKL1)..." -ForegroundColor Green
 Push-Location $root
 try {
     & $venvPython seed_db.py
@@ -91,6 +91,7 @@ if (-not $NoBrowser) {
 
 Write-Host ""
 Write-Host "NextLeg is starting in two new windows." -ForegroundColor Cyan
+Write-Host "  Scenario: Aiman Hafiz - SIN->KUL MH603 (ATLASKL1), Grand Hyatt KL"
 Write-Host "  Backend : http://127.0.0.1:8000  (docs at /docs)"
 Write-Host "  Frontend: http://localhost:5173"
 Write-Host "Close those windows to stop the servers."

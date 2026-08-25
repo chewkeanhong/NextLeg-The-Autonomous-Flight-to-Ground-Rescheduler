@@ -72,16 +72,11 @@ export function AgentEventStream({
       >
         {events.length === 0 ? (
           <div className="flex h-full items-center justify-center text-center text-slate-600">
-            <div>
-              <p className="mb-1">
-                {connection === "open"
-                  ? "Connected. Waiting for agent activity…"
-                  : "Awaiting connection…"}
-              </p>
-              <p className="text-xs">
-                Trigger a disruption to stream the repair loop.
-              </p>
-            </div>
+            <p>
+              {connection === "open"
+                ? "Connected. Waiting for agent activity…"
+                : "Awaiting connection…"}
+            </p>
           </div>
         ) : (
           events.map((evt) => {

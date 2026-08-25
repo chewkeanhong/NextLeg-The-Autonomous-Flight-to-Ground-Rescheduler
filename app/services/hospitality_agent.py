@@ -4,9 +4,14 @@ This agent is triggered when a flight delay pushes a traveler's arrival past
 their hotel's original check-in time. It:
 
 1. Queries the relational DB for the hotel booking and linked user/flight.
-2. Computes the minimum financial penalty (hours * hourly_rate).
-3. Applies cost-bounded autonomy: penalties within the budget are
-   auto-approved; anything above pauses the agent on an ``asyncio.Event``
+2. Computes the minimum financial penalty (hours * hourly_rate) against a
+   sequentially projected hotel arrival: new flight arrival + immigration
+   buffer (30m) + total ground transit duration (never the original
+   check-in plus the flight delay).
+3. Applies cost-bounded autonomy: penalties within the traveler's
+   ``auto_approve_limit`` read from the SQLite user record are
+   auto-approved (the database value is the strict threshold - no
+   fallback); anything above pauses the agent on an ``asyncio.Event``
    and emits a ``REQUIRES_HUMAN_APPROVAL`` stream event until a human calls
    ``POST /api/agent/approve-penalty``.
 4. Determines whether the new ETA exceeds the no-show deadline (escalation).
@@ -36,6 +41,7 @@ from app.models.schemas import (
     PenaltyBreakdown,
 )
 from app.services.approval_gate import ApprovalSuperseded, approval_gate
+from app.services.agent_engine import get_latest_plan
 from app.services.event_bus import event_bus
 
 logger = logging.getLogger("nextleg.hospitality_agent")
@@ -43,6 +49,10 @@ logger = logging.getLogger("nextleg.hospitality_agent")
 # Malaysia Time: the hotel-facing message is rendered in the property's local
 # timezone even though all persisted datetimes are normalized to UTC.
 _MYT = timezone(timedelta(hours=8), name="MYT")
+
+# Immigration buffer (minutes) between touchdown and the start of the ground
+# transit chain; the hotel ETA is built as ETA + this + total ground transit.
+_IMMIGRATION_BUFFER_MIN = 30
 
 
 def _as_aware(value: datetime) -> datetime:
@@ -74,8 +84,6 @@ class HospitalityAgent:
         session: AsyncSession,
         hotel_booking_id: int,
         new_flight_eta: datetime,
-        *,
-        limit_override: float | None = None,
     ) -> NegotiationResult:
         """Core negotiation logic.
 
@@ -83,8 +91,9 @@ class HospitalityAgent:
             session: Active async DB session.
             hotel_booking_id: PK of the hotel booking to negotiate for.
             new_flight_eta: The disrupted flight's updated arrival time.
-            limit_override: Autonomy budget (MYR) from the dashboard Settings
-                page; wins over ``settings.AUTONOMY_PENALTY_LIMIT_MYR``.
+
+        The autonomy threshold is the active user's ``auto_approve_limit``
+        queried from the SQLite database - no compiled fallback or default.
 
         Returns:
             A :class:`NegotiationResult` containing the outcome, penalty
@@ -125,15 +134,33 @@ class HospitalityAgent:
         flight_pnr = flight.pnr if flight else "UNKNOWN"
 
         # The hotel cares about when the guest reaches the PROPERTY, not when
-        # the flight lands. Project the disrupted ETA through the traveler's
-        # originally planned airport-to-hotel transfer (original check-in -
-        # scheduled arrival) so penalties/escalation stay logical.
+        # the flight lands. Build the property arrival SEQUENTIALLY - new
+        # flight arrival + 30m immigration buffer + total ground transit
+        # duration - instead of adding the flight delay to the original
+        # check-in time.
         planned_ground = (
             hotel.original_check_in - flight.scheduled_arrival
             if flight is not None
             else timedelta(0)
         )
-        expected_arrival = new_flight_eta + planned_ground
+        plan = get_latest_plan(flight_pnr)
+        if plan is not None and plan.total_ground_min is not None:
+            # Assigned transit legs define the ground duration; for a rail
+            # chain this ends at the arrival of the final (last-mile)
+            # segment.
+            ground_transit = timedelta(minutes=plan.total_ground_min)
+        else:
+            # No transit plan yet: project the originally planned ground
+            # chain minus the immigration buffer that is added explicitly.
+            ground_transit = max(
+                planned_ground - timedelta(minutes=_IMMIGRATION_BUFFER_MIN),
+                timedelta(0),
+            )
+        expected_arrival = (
+            new_flight_eta
+            + timedelta(minutes=_IMMIGRATION_BUFFER_MIN)
+            + ground_transit
+        )
 
         # ------------------------------------------------------------------
         # 2) Cost Logic: compute the penalty.
@@ -146,16 +173,18 @@ class HospitalityAgent:
         )
 
         # ------------------------------------------------------------------
-        # 2b) Cost-bounded autonomy: evaluate the penalty against the agent's
-        #     budget. Cheap holds are auto-approved; expensive ones pause the
-        #     execution thread until a human approves via the dashboard.
+        # 2b) Cost-bounded autonomy: evaluate the penalty against the
+        #     traveler's auto_approve_limit read from the SQLite user
+        #     record. The database value is the strict threshold - there is
+        #     no hardcoded fallback or default variable.
         # ------------------------------------------------------------------
         approval_mode = await self._evaluate_autonomy(
             trip_id=flight_pnr,
             hotel_booking_id=hotel_booking_id,
             hotel_name=hotel.hotel_name,
+            guest_name=user.name,
             penalty=penalty,
-            limit_override=limit_override,
+            auto_approve_limit=user.auto_approve_limit,
         )
 
         # ------------------------------------------------------------------
@@ -229,27 +258,28 @@ class HospitalityAgent:
         trip_id: str,
         hotel_booking_id: int,
         hotel_name: str,
+        guest_name: str,
         penalty: PenaltyBreakdown,
-        limit_override: float | None = None,
+        auto_approve_limit: float,
     ) -> str:
         """Cost-bounded autonomy check for a computed penalty.
 
+        ``auto_approve_limit`` is the active user's budget queried from the
+        SQLite database; it is used as-is (if the database value is 100,
+        the threshold is strictly 100).
+
         Returns the approval mode that authorized the spend:
 
-        * ``AUTO`` – penalty is within the agent's budget
-          (:attr:`settings.AUTONOMY_PENALTY_LIMIT_MYR`); the action is
-          logged and the negotiation proceeds without interruption.
-        * ``HUMAN_APPROVED`` – penalty exceeds the budget; the agent emits a
+        * ``AUTO`` – penalty is within the traveler's database-stored
+          ``auto_approve_limit``; the action is logged and the negotiation
+          proceeds without interruption.
+        * ``HUMAN_APPROVED`` – penalty exceeds the limit; the agent emits a
           ``REQUIRES_HUMAN_APPROVAL`` event and pauses on an
           :class:`asyncio.Event` until ``POST /api/agent/approve-penalty``
           releases it.
         """
 
-        limit = (
-            limit_override
-            if limit_override is not None
-            else settings.AUTONOMY_PENALTY_LIMIT_MYR
-        )
+        limit = float(auto_approve_limit)
         cost = penalty.total_penalty_myr
 
         if cost <= limit:
@@ -258,9 +288,11 @@ class HospitalityAgent:
                 "HospitalityAgent",
                 "EXECUTE",
                 f"Penalty MYR {cost:.2f} is within the MYR {limit:.2f} "
-                "autonomy budget - auto-approved without human review.",
+                f"auto-approve limit stored for {guest_name} in the "
+                "traveler database - auto-approved without human review.",
                 {"type": "AUTO_APPROVED", "penalty_amount": cost,
-                 "hotel_name": hotel_name, "limit": limit},
+                 "hotel_name": hotel_name, "limit": limit,
+                 "limit_source": "USER_DB"},
             )
             logger.info(
                 "Autonomy check: MYR %.2f <= MYR %.2f limit -> AUTO (hotel_booking=%d)",
@@ -273,9 +305,10 @@ class HospitalityAgent:
             trip_id,
             "HospitalityAgent",
             "ALERT",
-            f"Penalty MYR {cost:.2f} exceeds the MYR {limit:.2f} autonomy "
-            f"budget - pausing execution and requesting human approval from "
-            f"{hotel_name}.",
+            f"Penalty MYR {cost:.2f} exceeds the MYR {limit:.2f} "
+            f"auto-approve limit stored for {guest_name} in the traveler "
+            f"database - pausing execution and requesting human approval "
+            f"from {hotel_name}.",
             {
                 "type": "REQUIRES_HUMAN_APPROVAL",
                 "penalty_amount": cost,
@@ -283,6 +316,7 @@ class HospitalityAgent:
                 "hotel_booking_id": hotel_booking_id,
                 "currency": "MYR",
                 "limit": limit,
+                "limit_source": "USER_DB",
             },
         )
         logger.info(

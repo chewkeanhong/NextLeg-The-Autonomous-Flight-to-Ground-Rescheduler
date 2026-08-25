@@ -29,7 +29,14 @@ class User(Base):
     contact_email: Mapped[str] = mapped_column(String(255), nullable=False)
     traveler_type: Mapped[str] = mapped_column(
         String(50), nullable=False, default="leisure",
-        comment="business | student | leisure",
+        comment="leisure | business | student | family",
+    )
+    auto_approve_limit: Mapped[float] = mapped_column(
+        Float, nullable=False, default=50.0,
+        comment=(
+            "Strict autonomy budget (MYR) for hotel late penalties; the "
+            "HospitalityAgent reads this value from SQLite with no fallback"
+        ),
     )
 
     # Relationships: eagerly traverse a user's complete itinerary.

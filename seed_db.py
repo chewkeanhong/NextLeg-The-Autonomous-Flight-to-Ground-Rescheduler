@@ -1,8 +1,8 @@
 """Database seeding script for NextLeg.
 
-Creates all tables and populates the SQLite database with 2 realistic traveler
-profiles flying into KLIA (Kuala Lumpur International Airport) with hotel
-bookings in KL and Seremban, respectively.
+Creates all tables and populates the SQLite database with the single demo
+traveler flying into KLIA (Kuala Lumpur International Airport) with a hotel
+booking in KL.
 
 Run standalone:
     python seed_db.py
@@ -32,12 +32,14 @@ async def seed() -> None:
 
     async with async_session_factory() as session:
         # ------------------------------------------------------------------
-        # User 1: Aiman Hafiz – Business traveler, Singapore → KL
+        # The single demo traveler: Aiman Hafiz - Business, Singapore -> KL
         # ------------------------------------------------------------------
         user1 = User(
             name="Aiman Hafiz",
             contact_email="aiman.hafiz@corpmail.my",
             traveler_type="business",
+            # Strict autonomy budget read from SQLite by the HospitalityAgent.
+            auto_approve_limit=100.0,
         )
         flight1 = FlightBooking(
             pnr="ATLASKL1",
@@ -60,48 +62,14 @@ async def seed() -> None:
         user1.hotel_bookings.append(hotel1)
         session.add(user1)
 
-        # ------------------------------------------------------------------
-        # User 2: Priya Nair – Student traveler, Jakarta → KLIA, hotel in
-        #          Seremban (cheaper regional accommodation).
-        # ------------------------------------------------------------------
-        user2 = User(
-            name="Priya Nair",
-            contact_email="priya.nair@student.um.edu.my",
-            traveler_type="student",
-        )
-        flight2 = FlightBooking(
-            pnr="ATLASKL2",
-            flight_number="OD321",
-            origin="CGK",
-            destination="KUL",
-            scheduled_arrival=datetime(2026, 9, 5, 18, 30, tzinfo=_MYT),
-            current_status="ON_TIME",
-        )
-        hotel2 = HotelBooking(
-            hotel_name="Royale Bintang Seremban",
-            contact_email="reservations@royalebintangseremban.com",
-            # Logical chain: 18:30 arrival + 45m Grab to KL Sentral + ~75m
-            # transfer/KTM ride = 21:00 planned hotel arrival in Seremban.
-            original_check_in=datetime(2026, 9, 5, 21, 0, tzinfo=_MYT),
-            hourly_late_penalty=20.00,  # MYR per hour (budget hotel)
-            # Strict regional-hotel policy: unclaimed rooms release early, so
-            # larger simulated delays push this case into escalation.
-            no_show_deadline=datetime(2026, 9, 5, 22, 0, tzinfo=_MYT),
-        )
-        user2.flight_bookings.append(flight2)
-        user2.hotel_bookings.append(hotel2)
-        session.add(user2)
-
         await session.commit()
 
-    print("[OK] Database seeded successfully with 2 travelers:")
+    print("[OK] Database seeded successfully with the single demo traveler:")
     print("  1. Aiman Hafiz  - SIN->KUL, Grand Hyatt KL (business)")
-    print("  2. Priya Nair   - CGK->KUL, Royale Bintang Seremban (student)")
     print()
-    print("Demo scenarios (auto-injected by the environment simulator):")
-    print("  * ATLASKL1 45-120 min delay -> late fee negotiation (APPROVED)")
-    print("  * ATLASKL2 45-120 min delay -> can breach the 22:00 no-show")
-    print("    cutoff and ESCALATE to protect the Seremban booking")
+    print("Demo scenario (auto-injected by the environment simulator):")
+    print("  * ATLASKL1 45-120 min delay -> autonomous reschedule + late")
+    print("    fee negotiation against the MYR 100.00 auto-approve limit")
 
 
 if __name__ == "__main__":

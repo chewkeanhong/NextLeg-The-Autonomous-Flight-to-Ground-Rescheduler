@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { Itinerary } from "../types";
+import type { Itinerary, TransitSegment } from "../types";
 import type { ItinerarySnapshot } from "../lib/deriveItinerary";
 import { applyOffset, toClock } from "../lib/time";
 import { TRAVELER_TYPE_META, useUser } from "../context/UserContext";
@@ -81,6 +81,148 @@ function Pill({
   );
 }
 
+/** A ground leg resolved for rendering (segment + live-stream overlays). */
+interface ResolvedGroundLeg {
+  key: string;
+  icon: string;
+  accent: string;
+  title: string;
+  subtitle: string;
+  time: ReactNode;
+  originalTime?: ReactNode;
+  badge?: ReactNode;
+}
+
+/**
+ * Map the backend ``ground_legs`` array onto renderable rows, IN ORDER:
+ * one Executive Grab for business travelers, the KTM train PLUS its
+ * last-mile Grab for students, and so on. No vehicle is hardcoded — every
+ * TransitSegment the itinerary returns becomes one sequential row. Live
+ * event-stream state (failed pickup, rebooked train, rail closed, coach
+ * fallback, concession fare) is layered on top of the matching segment.
+ */
+function resolveGroundLegs(
+  base: Itinerary,
+  snapshot: ItinerarySnapshot,
+  filterInactiveLegs: boolean
+): ResolvedGroundLeg[] {
+  const { grab, ktm } = snapshot;
+
+  const legs: TransitSegment[] =
+    base.ground_legs?.length > 0
+      ? base.ground_legs
+      : // Legacy/degraded response without ground_legs: synthesize the
+        // original booking's legs so the timeline never renders empty.
+        [
+          ...(base.grab
+            ? [
+                {
+                  mode: "GRAB",
+                  origin: base.grab.pickup_location,
+                  destination: base.hotel?.hotel_name ?? "Hotel",
+                  time: base.grab.pickup_time,
+                  arrival_time: null,
+                  service_tier: "STANDARD",
+                  detail: "",
+                  last_mile: false,
+                },
+              ]
+            : []),
+          ...(base.ktm
+            ? [
+                {
+                  mode: "KTM",
+                  origin: base.ktm.origin,
+                  destination: base.ktm.destination,
+                  time: base.ktm.departure_time,
+                  arrival_time: null,
+                  service_tier: base.ktm.ticket_class,
+                  detail: "",
+                  last_mile: false,
+                },
+              ]
+            : []),
+        ];
+
+  const resolved: ResolvedGroundLeg[] = [];
+  legs.forEach((leg, index) => {
+    const route = `${leg.origin} → ${leg.destination}`;
+    if (leg.mode === "GRAB") {
+      if (leg.last_mile) {
+        // Appended station -> hotel connection (e.g. the student chain).
+        resolved.push({
+          key: `grab-lm-${index}`,
+          icon: "🚗",
+          accent: "bg-emerald-500/15 text-emerald-300",
+          title: `${leg.service_tier || "STANDARD"} Grab · last mile`,
+          subtitle: leg.detail || route,
+          time: toClock(leg.time),
+          badge: <Pill tone="emerald">LAST MILE</Pill>,
+        });
+        return;
+      }
+      // Door-to-door pickup: the live reschedule state wins over the plan.
+      if (filterInactiveLegs && grab.skipped) return; // optimizer assigned rail
+      const time = grab.pickup ?? leg.time;
+      const changed =
+        grab.pickup != null && toClock(grab.pickup) !== toClock(leg.time);
+      resolved.push({
+        key: `grab-${index}`,
+        icon: "🚗",
+        accent: "bg-emerald-500/15 text-emerald-300",
+        title:
+          leg.service_tier === "EXECUTIVE" ? "Executive Grab" : "Grab pickup",
+        subtitle: grab.failed
+          ? "Reschedule failed — passenger alerted"
+          : grab.nightFare
+          ? "Night-fare pricing applied"
+          : leg.detail || route,
+        time: toClock(time),
+        originalTime: changed ? toClock(leg.time) : undefined,
+        badge: grab.failed ? (
+          <Pill tone="rose">FAILED</Pill>
+        ) : changed ? (
+          <Pill tone="emerald">RESCHEDULED</Pill>
+        ) : undefined,
+      });
+      return;
+    }
+    // Rail segment: live rebooking / closure / bypass wins over the plan.
+    if (filterInactiveLegs && (ktm.bypassed || ktm.railClosed)) return;
+    const liveTime = ktm.railClosed
+      ? "CLOSED"
+      : toClock(ktm.fallback ? ktm.coachDeparture : ktm.departure ?? leg.time);
+    resolved.push({
+      key: `ktm-${index}`,
+      icon: "🚆",
+      accent: "bg-sky-500/15 text-sky-300",
+      title: ktm.fallback
+        ? "Intercity coach (rail fallback)"
+        : ktm.trainNumber
+        ? `KTM train ${ktm.trainNumber}`
+        : base.ktm?.train_number && base.ktm.origin === leg.origin
+        ? `KTM train ${base.ktm.train_number}`
+        : "KTM train",
+      subtitle: ktm.fallback
+        ? "Rail sold out — rebooked on coach/bus"
+        : [route, leg.detail].filter(Boolean).join(" · "),
+      time: liveTime,
+      originalTime:
+        !ktm.railClosed && liveTime !== toClock(leg.time)
+          ? toClock(leg.time)
+          : undefined,
+      badge: ktm.fallback ? (
+        <Pill tone="amber">COACH</Pill>
+      ) : ktm.departure ? (
+        <Pill tone="emerald">REBOOKED</Pill>
+      ) : /concession/i.test(leg.detail) ? (
+        <Pill tone="sky">CONCESSION</Pill>
+      ) : undefined,
+    });
+  });
+  return resolved;
+}
+
 /** Left column: the traveler's multi-modal itinerary (flight + ground + hotel). */
 export function ItineraryPanel({
   base,
@@ -88,10 +230,13 @@ export function ItineraryPanel({
   loading,
   error,
 }: ItineraryPanelProps) {
-  const { grab, ktm, hotel, finalStatus } = snapshot;
+  const { hotel, finalStatus } = snapshot;
   // The profile tag beside the traveler name tracks the active Settings
   // profile (global context), not the traveler_type seeded in the DB.
-  const { profile } = useUser();
+  // hasAcknowledgedReschedule turns true once the traveler confirms the
+  // disruption modal: the GROUND & STAY timeline then collapses to ONLY the
+  // active transportation assigned from KLIA to the hotel.
+  const { profile, hasAcknowledgedReschedule } = useUser();
   const profileLabel = TRAVELER_TYPE_META[profile.travelerType].label;
 
   if (!base) {
@@ -114,13 +259,6 @@ export function ItineraryPanel({
   const flight = base.flight;
   const disrupted = snapshot.disruption != null;
 
-  // Grab: live reschedule wins over the original pickup.
-  const grabTime = grab.pickup ?? base.grab?.pickup_time ?? null;
-  const grabChanged = grab.pickup != null;
-
-  // KTM: live rebooking / closure / bypass wins over the original slot.
-  const ktmTime = ktm.departure ?? base.ktm?.departure_time ?? null;
-
   // Hotel: negotiated arrival only exists once the agent has acted; the row
   // then switches to the new check-in time (old one struck through).
   const hotelNotified = hotel.receptionistNotified;
@@ -137,6 +275,14 @@ export function ItineraryPanel({
         )
       )
     : toClock(base.hotel?.original_check_in ?? "");
+
+  // After acknowledgement, transit segments whose status is bypassed
+  // (business rail bypass), cancelled (rail closed for the night) or
+  // skipped (mode optimizer assigned the other mode) are filtered out of
+  // the ground_legs array — the traveler sees exactly the legs the agents
+  // assigned. Before any acknowledgement the timeline renders as normal.
+  const filterInactiveLegs = hasAcknowledgedReschedule;
+  const groundLegs = resolveGroundLegs(base, snapshot, filterInactiveLegs);
 
   return (
     <section className="flex h-full flex-col rounded-2xl border border-slate-800 bg-slate-900/40 p-5">
@@ -218,85 +364,25 @@ export function ItineraryPanel({
           Ground &amp; Stay
         </p>
 
-        {base.grab && (
-          <>
-            <LegRow
-              icon="🚗"
-              accent="bg-emerald-500/15 text-emerald-300"
-              title="Grab pickup"
-              subtitle={
-                grab.skipped
-                  ? "Mode optimizer assigned the rail leg"
-                  : grab.failed
-                  ? "Reschedule failed — passenger alerted"
-                  : grab.nightFare
-                  ? "Night-fare pricing applied"
-                  : base.grab.pickup_location
-              }
-              time={toClock(grabTime)}
-              originalTime={
-                grabChanged &&
-                toClock(base.grab.pickup_time) !== toClock(grabTime)
-                  ? toClock(base.grab.pickup_time)
-                  : undefined
-              }
-              badge={
-                grab.skipped ? (
-                  <Pill tone="sky">RAIL CHOSEN</Pill>
-                ) : grab.failed ? (
-                  <Pill tone="rose">FAILED</Pill>
-                ) : grabChanged ? (
-                  <Pill tone="emerald">RESCHEDULED</Pill>
-                ) : undefined
-              }
-            />
-            <div className="ml-4 h-4 border-l border-dashed border-slate-700" />
-          </>
-        )}
-
-        {base.ktm && (
-          <>
-            <LegRow
-              icon="🚆"
-              accent="bg-sky-500/15 text-sky-300"
-              title={
-                ktm.fallback
-                  ? "Intercity coach (rail fallback)"
-                  : ktm.trainNumber
-                  ? `KTM train ${ktm.trainNumber}`
-                  : `KTM train ${base.ktm.train_number}`
-              }
-              subtitle={
-                ktm.railClosed
-                  ? "Closed for the night — fallback applied"
-                  : ktm.fallback
-                  ? "Rail sold out — rebooked on coach/bus"
-                  : `${base.ktm.origin} → ${base.ktm.destination}`
-              }
-              time={
-                ktm.railClosed ? "CLOSED" : toClock(ktm.fallback ? ktm.coachDeparture : ktmTime)
-              }
-              originalTime={
-                !ktm.railClosed &&
-                toClock(base.ktm.departure_time) !==
-                  toClock(ktm.fallback ? ktm.coachDeparture : ktmTime)
-                  ? toClock(base.ktm.departure_time)
-                  : undefined
-              }
-              badge={
-                ktm.railClosed ? (
-                  <Pill tone="rose">RAIL CLOSED</Pill>
-                ) : ktm.bypassed ? (
-                  <Pill tone="sky">BYPASSED</Pill>
-                ) : ktm.fallback ? (
-                  <Pill tone="amber">COACH</Pill>
-                ) : ktm.departure ? (
-                  <Pill tone="emerald">REBOOKED</Pill>
-                ) : undefined
-              }
-            />
-            <div className="ml-4 h-4 border-l border-dashed border-slate-700" />
-          </>
+        {groundLegs.length > 0 ? (
+          groundLegs.map((leg, i) => (
+            <div key={leg.key}>
+              <LegRow
+                icon={leg.icon}
+                accent={leg.accent}
+                title={leg.title}
+                subtitle={leg.subtitle}
+                time={leg.time}
+                originalTime={leg.originalTime}
+                badge={leg.badge}
+              />
+              {i < groundLegs.length - 1 && (
+                <div className="ml-4 h-4 border-l border-dashed border-slate-700" />
+              )}
+            </div>
+          ))
+        ) : (
+          <p className="text-xs text-slate-500">No ground transit assigned yet.</p>
         )}
 
         {base.hotel && (

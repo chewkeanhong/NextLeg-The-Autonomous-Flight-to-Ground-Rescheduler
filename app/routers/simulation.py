@@ -20,8 +20,11 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import update
 
+from app.database import async_session_factory
 from app.models.agent_state import PassengerTripState
+from app.models.db_models import User
 from app.services.agent_engine import run_trip_agent_loop
 from app.services.atlas_service import FlightNotFoundError, atlas_service
 from app.services.environment_simulation import DISRUPTED_PNRS, replan_trip
@@ -153,6 +156,19 @@ async def save_traveler_prefs(request: TravelerPrefsRequest) -> dict:
         traveler_type=request.traveler_type,
         auto_approve_limit=request.auto_approve_limit,
     )
+
+    # The HospitalityAgent reads the autonomy budget strictly from SQLite
+    # (the active user's auto_approve_limit - no fallback), so the saved
+    # limit is persisted onto the traveler records; the Settings page
+    # configures the autonomy budget for the whole demo pipeline.
+    if request.auto_approve_limit is not None:
+        async with async_session_factory() as session:
+            await session.execute(
+                update(User).values(
+                    auto_approve_limit=request.auto_approve_limit
+                )
+            )
+            await session.commit()
 
     replanned: list[str] = []
     if request.replan:

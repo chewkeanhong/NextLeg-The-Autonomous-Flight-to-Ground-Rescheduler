@@ -75,9 +75,10 @@ class Settings:
         os.getenv("NEXTLEG_SIMULATION_DISRUPTION_PROBABILITY", "0.6")
     )
 
-    #: PNR targeted by the first (forced) scan so the demo dashboard, which
-    #: watches this traveler, reliably sees the disruption ~1 minute after
-    #: startup. Falls back to a random eligible flight when not available.
+    #: Watched trip PNR. The demo ships a single trip and the environment
+    #: simulator targets it directly (see ACTIVE_TRIP_PNR in
+    #: environment_simulation.py); kept as env config for parity with the
+    #: frontend's watched TRIP_ID.
     SIMULATION_FIRST_PNR: str = os.getenv(
         "NEXTLEG_SIMULATION_FIRST_PNR", "ATLASKL1"
     )

@@ -147,6 +147,32 @@ export interface ItineraryHotel {
   currency: string;
 }
 
+/**
+ * One ordered ground-transit segment of the KLIA -> hotel journey
+ * (backend TransitSegment). Ground transit is returned as an array
+ * (`ground_legs`): business travelers get ONE Executive Grab segment,
+ * students get TWO segments (KTM train + last-mile standard Grab); the
+ * hotel ETA is the arrival_time of the final segment.
+ */
+export interface TransitSegment {
+  /** GRAB | KTM. */
+  mode: string;
+  /** Segment start (pickup point/station). */
+  origin: string;
+  /** Segment end (station/hotel). */
+  destination: string;
+  /** Pickup time (Grab) or departure time (rail). */
+  time: string;
+  /** Projected arrival at this segment's destination (hotel ETA on the final leg). */
+  arrival_time: string | null;
+  /** Vehicle/service class: EXECUTIVE / STANDARD / ticket class. */
+  service_tier: string;
+  /** Human-readable note for the segment. */
+  detail: string;
+  /** True for the appended station -> hotel connection. */
+  last_mile: boolean;
+}
+
 /** One traveler's complete multi-modal itinerary. */
 export interface Itinerary {
   traveler: TravelerInfo;
@@ -155,6 +181,8 @@ export interface Itinerary {
   grab: ItineraryGrab | null;
   ktm: ItineraryKtm | null;
   hotel: ItineraryHotel | null;
+  /** Assigned ground-transit segments in journey order. */
+  ground_legs: TransitSegment[];
 }
 
 // ---------------------------------------------------------------------------

@@ -2,10 +2,10 @@
 
 This module is what makes NextLeg truly autonomous: instead of waiting for a
 human to press "simulate disruption", an :class:`AsyncIOScheduler` job wakes
-every ``SIMULATION_SCAN_INTERVAL_SECONDS`` and scans active
-:class:`~app.models.db_models.FlightBooking` records. For each eligible flight
-it runs the *environmental reasoning* step - selecting a plausible disruption
-cause, computing a new ETA (45-120 minutes late), persisting it to SQLite and
+every ``SIMULATION_SCAN_INTERVAL_SECONDS`` and targets the single active demo
+trip (``ATLASKL1``). When the eligibility check passes it runs the
+*environmental reasoning* step - selecting a plausible disruption cause,
+computing a new ETA (45-120 minutes late), persisting it to SQLite and
 mirroring it into the Atlas sandbox - before handing the trip off to the agent
 pipeline:
 
@@ -17,9 +17,11 @@ frontend watching ``/api/ws/trip-stream/{pnr}`` sees the agent think in real
 time.
 
 Design notes:
-    * Each booking is disrupted at most once per process lifetime (tracked in
+    * The demo ships exactly ONE trip (ATLASKL1); the scan targets it
+      directly - no candidate lists, no random trip selection.
+    * The booking is disrupted at most once per process lifetime (tracked in
       :data:`DISRUPTED_PNRS`), so repeated scans stay quiet after the demo
-      flights have been healed.
+      flight has been healed.
     * A per-scan probability gate keeps the simulation organic; the manual
       trigger endpoint bypasses it for deterministic demos.
     * The job never raises into the scheduler: all failures are logged and
@@ -40,7 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import async_session_factory
-from app.models.db_models import FlightBooking, HotelBooking
+from app.models.db_models import FlightBooking, HotelBooking, User
 from app.services import mock_store
 from app.services.agent_engine import run_trip_agent_loop
 from app.services.atlas_service import atlas_service
@@ -56,6 +58,10 @@ logger = logging.getLogger("nextleg.environment")
 
 AGENT_NAME = "EnvironmentSimulator"
 JOB_ID = "environment-scan"
+
+#: The single active demo trip. The environment simulator targets this one
+#: booking exclusively - there is no multi-trip selection in the demo.
+ACTIVE_TRIP_PNR = "ATLASKL1"
 
 #: Plausible disruption causes surfaced during environmental reasoning.
 DISRUPTION_CAUSES: tuple[str, ...] = (
@@ -208,8 +214,6 @@ async def simulate_environment_disruption(
 async def _run_hospitality_handoff(
     pnr: str,
     new_eta: datetime,
-    *,
-    limit_override: float | None = None,
 ) -> None:
     """Invoke the HospitalityAgent for the disrupted flight's hotel booking.
 
@@ -237,7 +241,7 @@ async def _run_hospitality_handoff(
                     {"hotel_booking_id": hotel.id, "hotel_name": hotel.hotel_name},
                 )
                 negotiation = await hospitality_agent.negotiate_late_checkin(
-                    session, hotel.id, new_eta, limit_override=limit_override
+                    session, hotel.id, new_eta
                 )
                 await event_bus.publish(
                     pnr, "HospitalityAgent", "EXECUTE",
@@ -289,10 +293,6 @@ async def run_disruption_pipeline(
         booking, delay_minutes=delay_minutes, cause=cause
     )
 
-    # The dashboard's Settings page can override the traveler profile and the
-    # autonomy budget; the pipeline always honors the latest saved values.
-    prefs = get_prefs()
-
     # Transit cascade: monitor -> calculate -> execute (Grab/KTM repair).
     # Suppress the loop's terminal DONE so the stream stays open for the
     # hospitality handoff; this pipeline emits its own DONE at the end.
@@ -303,9 +303,9 @@ async def run_disruption_pipeline(
     )
 
     # Hotel protection: negotiate late check-in / escalate past no-show.
-    await _run_hospitality_handoff(
-        pnr, disruption["new_eta"], limit_override=prefs.auto_approve_limit
-    )
+    # The autonomy threshold is the user's auto_approve_limit queried from
+    # SQLite inside the HospitalityAgent itself.
+    await _run_hospitality_handoff(pnr, disruption["new_eta"])
 
     await event_bus.publish(
         pnr, AGENT_NAME, "DONE",
@@ -334,22 +334,30 @@ async def replan_trip(pnr: str) -> dict[str, Any]:
             select(FlightBooking).where(FlightBooking.pnr == pnr)
         )
         booking = result.scalar_one_or_none()
+        owner = (
+            await session.get(User, booking.user_id)
+            if booking is not None
+            else None
+        )
     if booking is None:
         return {"replanned": False, "reason": f"no booking for pnr {pnr}"}
 
     prefs = get_prefs()
     limit_note = (
-        f"MYR {prefs.auto_approve_limit:.2f}"
-        if prefs.auto_approve_limit is not None
-        else f"MYR {settings.AUTONOMY_PENALTY_LIMIT_MYR:.2f}"
+        f"MYR {owner.auto_approve_limit:.2f} (queried from the traveler "
+        "database)"
+        if owner is not None
+        else "unknown"
     )
     await event_bus.publish(
         pnr, AGENT_NAME, "INFO",
         f"Configuration update received: re-planning {pnr} with profile "
         f"'{prefs.traveler_type or 'default'}' and {limit_note} hotel "
-        "autonomy budget.",
+        "auto-approve limit.",
         {"traveler_type": prefs.traveler_type,
-         "auto_approve_limit": prefs.auto_approve_limit},
+         "auto_approve_limit": (
+             owner.auto_approve_limit if owner is not None else None
+         )},
     )
     disruption = await run_disruption_pipeline(booking)
     return {"replanned": True, **disruption}
@@ -360,18 +368,13 @@ async def replan_trip(pnr: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-async def run_environment_scan(
-    *, force: bool = False, preferred_pnr: str | None = None
-) -> dict[str, Any]:
-    """Scan active FlightBookings and disrupt one when the roll passes.
+async def run_environment_scan(*, force: bool = False) -> dict[str, Any]:
+    """Target the single active demo trip (ATLASKL1) for disruption.
 
     Args:
         force: When ``True`` (manual demo trigger / first startup scan) the
-            probability gate is bypassed so a disruption is guaranteed if any
-            flight is eligible.
-        preferred_pnr: When set and eligible, this booking is disrupted
-            instead of a random pick (used by the first scan so the demo
-            dashboard sees its watched traveler).
+            probability gate is bypassed so a disruption is guaranteed while
+            the trip is still eligible.
 
     Returns:
         A summary dict: ``disrupted`` (bool), plus the disruption details
@@ -381,48 +384,49 @@ async def run_environment_scan(
 
     async with async_session_factory() as session:
         result = await session.execute(
-            select(FlightBooking).where(FlightBooking.current_status == "ON_TIME")
+            select(FlightBooking).where(FlightBooking.pnr == ACTIVE_TRIP_PNR)
         )
-        candidates = [
-            b for b in result.scalars().all() if b.pnr not in DISRUPTED_PNRS
-        ]
+        booking = result.scalar_one_or_none()
 
-    if not candidates:
-        logger.info("Environment scan: no eligible flights remain.")
-        return {"disrupted": False, "reason": "no eligible flights remain"}
+    if booking is None:
+        logger.info("Environment scan: active trip %s not found.", ACTIVE_TRIP_PNR)
+        return {
+            "disrupted": False,
+            "reason": f"active trip {ACTIVE_TRIP_PNR} not found",
+        }
+    if booking.pnr in DISRUPTED_PNRS or booking.current_status != "ON_TIME":
+        logger.info(
+            "Environment scan: %s already disrupted/healed - staying quiet.",
+            ACTIVE_TRIP_PNR,
+        )
+        return {
+            "disrupted": False,
+            "reason": f"{ACTIVE_TRIP_PNR} is no longer eligible",
+        }
 
     roll = random.random()
     if not force and roll > settings.SIMULATION_DISRUPTION_PROBABILITY:
         logger.info("Environment scan: no disruption this cycle (roll=%.2f).", roll)
         return {"disrupted": False, "reason": "probability roll did not trigger"}
 
-    preferred = (
-        next((b for b in candidates if b.pnr == preferred_pnr), None)
-        if preferred_pnr
-        else None
-    )
-    booking = preferred or random.choice(candidates)
     disruption = await run_disruption_pipeline(booking)
     return {"disrupted": True, **disruption}
 
 
 async def _scan_active_flights() -> None:
-    """APScheduler job: probability-gated environment scan.
+    """APScheduler job: probability-gated scan of the single active trip.
 
-    The very first scan (one interval after startup, ~1 minute) is forced and
-    targets the dashboard's watched traveler so the demo reliably shows the
-    disruption shortly after launch; later scans stay organic.
+    The very first scan (one interval after startup) is forced so the demo
+    reliably shows the disruption shortly after launch; later scans stay
+    organic.
     """
 
     global _first_scan_done
     try:
-        if not _first_scan_done:
-            _first_scan_done = True
-            await run_environment_scan(
-                force=True, preferred_pnr=settings.SIMULATION_FIRST_PNR
-            )
-        else:
-            await run_environment_scan(force=False)
+        # The first scan bypasses the probability gate so the demo reliably
+        # disrupts shortly after startup; every later tick stays organic.
+        await run_environment_scan(force=not _first_scan_done)
+        _first_scan_done = True
     except Exception:  # noqa: BLE001 - never let a job crash the scheduler
         logger.exception("Environment scan job failed")
 
@@ -431,8 +435,8 @@ def start_scheduler() -> None:
     """Register the scan job and start the background scheduler.
 
     The first scan fires ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` after
-    startup (forced, targeting the watched traveler) so demos get a clean
-    on-time dashboard before the first disruption; later ticks stay
+    startup (forced, targeting the single active trip ATLASKL1) so demos get
+    a clean on-time dashboard before the first disruption; later ticks stay
     probability-gated.
     """
 

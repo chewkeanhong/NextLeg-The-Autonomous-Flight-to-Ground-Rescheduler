@@ -36,10 +36,10 @@ class EnvironmentScanResponse(BaseModel):
         json_schema_extra={
             "example": {
                 "disrupted": True,
-                "pnr": "ATLASKL2",
+                "pnr": "ATLASKL1",
                 "cause": "ATC ground stop issued for arrival airport",
                 "delay_minutes": 87,
-                "stream_ws": "/api/ws/trip-stream/ATLASKL2",
+                "stream_ws": "/api/ws/trip-stream/ATLASKL1",
             }
         }
     )
