@@ -1,8 +1,10 @@
 # NextLeg one-command launcher.
 #
-# Boots the FastAPI backend (port 8000) and the Vite frontend (port 5173) with
-# a single command, performing first-run setup automatically. All ports,
-# parameters, and behavior are identical to running the steps by hand.
+# Boots the FastAPI backend (port 8000) and the Vite frontend (port 5173)
+# SILENTLY IN THIS TERMINAL - no extra windows are spawned. Server output is
+# streamed to log files under .nextleg-logs\ so this console stays clean.
+#
+# Press Ctrl+C in this terminal to gracefully stop both servers.
 #
 # Usage:
 #   .\run.ps1              # setup if needed, then start both servers
@@ -19,6 +21,15 @@ $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $frontend = Join-Path $root "frontend"
 $venvPython = Join-Path $root ".venv\Scripts\python.exe"
+$logs = Join-Path $root ".nextleg-logs"
+
+# Kill a process AND its children (uvicorn --reload and npm each spawn child
+# processes that a plain Stop-Process would orphan).
+function Stop-ProcessTree([System.Diagnostics.Process]$Process) {
+    if ($null -ne $Process -and -not $Process.HasExited) {
+        cmd /c "taskkill /PID $($Process.Id) /T /F" 2>&1 | Out-Null
+    }
+}
 
 Write-Host "=== NextLeg launcher ===" -ForegroundColor Cyan
 
@@ -49,13 +60,13 @@ if ($Reinstall -or -not (Test-Path (Join-Path $frontend "node_modules"))) {
     Write-Host "[frontend] node_modules present - skipping install." -ForegroundColor DarkGray
 }
 
-# --- 3. Launch both servers, each in its own window ------------------------
+# --- 3. Reseed the demo database -------------------------------------------
 # Every launch starts from the pristine seeded schedule so the autonomous
 # first disruption (~30s in) always has an on-time watched flight to disrupt.
 Write-Host "[db] Reseeding demo database (single traveler: Aiman Hafiz / ATLASKL1)..." -ForegroundColor Green
 Push-Location $root
 try {
-    & $venvPython seed_db.py
+    & $venvPython seed_db.py | Out-Null
 } finally {
     Pop-Location
 }
@@ -71,27 +82,54 @@ $env:NO_PROXY = "127.0.0.1,localhost"
 $env:NEXTLEG_SIMULATION_ENABLED = "true"
 $env:NEXTLEG_INTERNAL_BASE_URL = "http://127.0.0.1:8000"
 
-Write-Host "[run] Starting backend on http://127.0.0.1:8000 ..." -ForegroundColor Green
-Start-Process -FilePath "powershell" -ArgumentList @(
-    "-NoExit", "-Command",
-    "cd `"$root`"; .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000"
-)
+New-Item -ItemType Directory -Force -Path $logs | Out-Null
+$backendLog = Join-Path $logs "backend.log"
+$frontendLog = Join-Path $logs "frontend.log"
 
-Write-Host "[run] Starting frontend on http://localhost:5173 ..." -ForegroundColor Green
-Start-Process -FilePath "powershell" -ArgumentList @(
-    "-NoExit", "-Command",
-    "cd `"$frontend`"; npm run dev"
-)
+$backendProcess = $null
+$frontendProcess = $null
 
-# --- 4. Open the dashboard once Vite has had time to boot ------------------
-if (-not $NoBrowser) {
-    Start-Sleep -Seconds 5
-    Start-Process "http://localhost:5173"
+try {
+    # --- 4. Start both servers hidden, attached to THIS terminal -----------
+    Write-Host "[backend] Starting on http://127.0.0.1:8000 ..." -ForegroundColor Green
+    $backendProcess = Start-Process -FilePath $venvPython `
+        -ArgumentList "-m", "uvicorn", "app.main:app", "--reload", "--port", "8000" `
+        -WorkingDirectory $root `
+        -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $backendLog -RedirectStandardError (Join-Path $logs "backend.err.log")
+
+    Write-Host "[frontend] Starting on http://localhost:5173 ..." -ForegroundColor Green
+    $frontendProcess = Start-Process -FilePath "npm.cmd" `
+        -ArgumentList "run", "dev" `
+        -WorkingDirectory $frontend `
+        -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $frontendLog -RedirectStandardError (Join-Path $logs "frontend.err.log")
+
+    # --- 5. Give Vite time to bind its port BEFORE opening the browser -----
+    if (-not $NoBrowser) {
+        Start-Sleep -Seconds 4
+        Write-Host "[browser] Opening http://localhost:5173 ..." -ForegroundColor Green
+        Start-Process "http://localhost:5173"
+    } else {
+        Start-Sleep -Seconds 4
+    }
+
+    Write-Host ""
+    Write-Host "NextLeg is running in this terminal." -ForegroundColor Cyan
+    Write-Host "  Backend : http://127.0.0.1:8000  (docs at /docs)"
+    Write-Host "  Frontend: http://localhost:5173"
+    Write-Host "  Logs    : $logs"
+    Write-Host "Press Ctrl+C to stop both servers."
+
+    # --- 6. Keep this terminal alive until a server dies or Ctrl+C ---------
+    while (-not $backendProcess.HasExited -and -not $frontendProcess.HasExited) {
+        Start-Sleep -Seconds 1
+    }
+    Write-Host "[run] A server exited unexpectedly - shutting down." -ForegroundColor Red
+} finally {
+    # Ctrl+C or any failure lands here: kill both process trees.
+    Write-Host "[shutdown] Stopping backend and frontend..." -ForegroundColor Yellow
+    Stop-ProcessTree $frontendProcess
+    Stop-ProcessTree $backendProcess
+    Write-Host "[shutdown] Done." -ForegroundColor Yellow
 }
-
-Write-Host ""
-Write-Host "NextLeg is starting in two new windows." -ForegroundColor Cyan
-Write-Host "  Scenario: Aiman Hafiz - SIN->KUL MH603 (ATLASKL1), Grand Hyatt KL"
-Write-Host "  Backend : http://127.0.0.1:8000  (docs at /docs)"
-Write-Host "  Frontend: http://localhost:5173"
-Write-Host "Close those windows to stop the servers."

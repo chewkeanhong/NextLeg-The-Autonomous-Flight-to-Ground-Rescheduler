@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 
+from datetime import timedelta
+
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
 
@@ -26,12 +28,29 @@ from app.models.schemas import (
     TravelerInfo,
 )
 from app.services import mock_store
-from app.services.agent_engine import get_latest_plan
+from app.services.agent_engine import (
+    _HOTEL_LOBBY_BUFFER_MIN,
+    _LAST_MILE_ALIGHT_BUFFER_MIN,
+    _RAIL_LASTMILE_MIN_BY_ROUTE,
+    _RAIL_LASTMILE_MIN_DEFAULT,
+    _RAIL_RIDE_MIN_BY_ROUTE,
+    _RAIL_RIDE_MIN_DEFAULT,
+    _normalize_traveler_type,
+    get_latest_plan,
+)
 from app.services.atlas_service import atlas_service
+from app.services.traveler_prefs import effective_backend_traveler_type
 
 logger = logging.getLogger("nextleg.itinerary")
 
 router = APIRouter(prefix="/api/itinerary", tags=["itinerary"])
+
+
+def _effective_persona(user: User) -> str:
+    """Canonical persona for the traveler: Settings override wins over DB."""
+
+    override = effective_backend_traveler_type()
+    return _normalize_traveler_type(override or user.traveler_type)
 
 
 async def _live_flight(booking: FlightBooking) -> ItineraryFlight:
@@ -126,6 +145,93 @@ async def get_itinerary(user_id: int) -> ItineraryResponse:
     plan = get_latest_plan(pnr)
     hotel_name = hotel.hotel_name if hotel is not None else ""
     ground_legs: list[TransitSegment] = []
+    if plan is None and grab and ktm and _effective_persona(user) == "student":
+        # Student pre-disruption itinerary (strictly two sequential legs):
+        # KTM train from KLIA to KL Sentral FIRST, then the standard
+        # last-mile Grab from KL Sentral to the hotel - never a Grab from
+        # KLIA. Times follow the same buffer model the transit engine uses
+        # when rebooking so the chain stays chronological.
+        route = (ktm["origin"], ktm["destination"])
+        rail_arrival = ktm["departure_time"] + timedelta(
+            minutes=_RAIL_RIDE_MIN_BY_ROUTE.get(route, _RAIL_RIDE_MIN_DEFAULT)
+        )
+        last_mile_pickup = rail_arrival + timedelta(
+            minutes=_LAST_MILE_ALIGHT_BUFFER_MIN
+        )
+        last_mile_arrival = last_mile_pickup + timedelta(
+            minutes=_RAIL_LASTMILE_MIN_BY_ROUTE.get(
+                route, _RAIL_LASTMILE_MIN_DEFAULT
+            )
+        )
+        ground_legs.append(
+            TransitSegment(
+                mode="KTM",
+                origin=ktm["origin"],
+                destination=ktm["destination"],
+                time=ktm["departure_time"],
+                arrival_time=rail_arrival,
+                service_tier=ktm["ticket_class"],
+                detail=f"Train {ktm['train_number']} - student concession fare",
+            )
+        )
+        ground_legs.append(
+            TransitSegment(
+                mode="GRAB",
+                origin=ktm["destination"],
+                destination=hotel_name or "the hotel",
+                time=last_mile_pickup,
+                arrival_time=last_mile_arrival + timedelta(
+                    minutes=_HOTEL_LOBBY_BUFFER_MIN
+                ),
+                service_tier="STANDARD",
+                detail="Standard Grab - last-mile connection from KL Sentral",
+                last_mile=True,
+            )
+        )
+        return ItineraryResponse(
+            traveler=TravelerInfo(
+                id=user.id,
+                name=user.name,
+                contact_email=user.contact_email,
+                traveler_type=user.traveler_type,
+            ),
+            trip_id=pnr,
+            flight=await _live_flight(booking),
+            grab=(
+                ItineraryGrab(
+                    booking_id=grab["ride_booking_id"],
+                    pickup_time=grab["pickup_time"],
+                    pickup_location=grab["pickup_location"],
+                )
+                if grab
+                else None
+            ),
+            ktm=(
+                ItineraryKtm(
+                    ticket_id=ktm["ticket_id"],
+                    train_number=ktm["train_number"],
+                    ticket_class=ktm["ticket_class"],
+                    origin=ktm["origin"],
+                    destination=ktm["destination"],
+                    departure_time=ktm["departure_time"],
+                )
+                if ktm
+                else None
+            ),
+            hotel=(
+                ItineraryHotel(
+                    booking_id=hotel.id,
+                    hotel_name=hotel.hotel_name,
+                    original_check_in=hotel.original_check_in,
+                    no_show_deadline=hotel.no_show_deadline,
+                    hourly_late_penalty=hotel.hourly_late_penalty,
+                )
+                if hotel
+                else None
+            ),
+            ground_legs=ground_legs,
+        )
+
     if grab and not (
         plan is not None and plan.mode_optimized and plan.selected_mode == "KTM"
     ):

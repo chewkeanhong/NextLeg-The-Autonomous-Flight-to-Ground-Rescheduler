@@ -52,9 +52,10 @@ async def seed() -> None:
         hotel1 = HotelBooking(
             hotel_name="Grand Hyatt Kuala Lumpur",
             contact_email="frontdesk@grandhyattkl.com",
-            # Logical chain: 15:00 arrival + 40m immigration/baggage Grab
-            # pickup + ~60m KLIA->KL drive = 16:40 planned hotel arrival.
-            original_check_in=datetime(2026, 9, 5, 16, 40, tzinfo=_MYT),
+            # Chronological ground chain off the 15:00 arrival: 15:40 KTM
+            # from KLIA -> 16:10 KL Sentral -> 16:30 last-mile Grab ->
+            # ~16:40 at the hotel + 10m lobby walk = 16:50 check-in.
+            original_check_in=datetime(2026, 9, 5, 16, 50, tzinfo=_MYT),
             hourly_late_penalty=35.00,  # MYR per hour
             no_show_deadline=datetime(2026, 9, 5, 23, 0, tzinfo=_MYT),
         )

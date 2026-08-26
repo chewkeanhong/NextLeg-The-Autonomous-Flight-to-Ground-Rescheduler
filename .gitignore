@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# NextLeg launcher server logs (run.ps1)
+.nextleg-logs/

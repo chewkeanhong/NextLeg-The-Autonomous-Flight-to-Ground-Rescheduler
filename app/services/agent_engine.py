@@ -79,6 +79,10 @@ _RAIL_LASTMILE_MIN_DEFAULT = 25
 # Buffer between the train arriving at the station and the last-mile Grab
 # pickup (alighting + walk to the ride-hailing point).
 _LAST_MILE_ALIGHT_BUFFER_MIN = 5
+# Walking buffer from stepping out of the final ground vehicle to reaching
+# the hotel lobby (the hotel ETA is always the FINAL ground leg's arrival
+# plus this buffer, so check-in can never precede the last segment).
+_HOTEL_LOBBY_BUFFER_MIN = 10
 # Full-fare airport rail ticket (MYR); concessions discount it per profile.
 _RAIL_FARE_MYR = 65.0
 _RAIL_FARE_FACTOR_BY_PROFILE = {"student": 0.4, "family": 0.8}
@@ -285,24 +289,24 @@ class TransitPlan(BaseModel):
     )
 
     # Sequential hotel arrival projection. The hotel ETA is NEVER the
-    # original check-in plus the flight delay: it is walked leg-by-leg as
-    # new flight arrival + immigration buffer + total ground transit.
+    # original check-in plus the flight delay: it is strictly the arrival
+    # of the FINAL ground leg plus the lobby walking buffer.
     hotel_eta: datetime | None = Field(
         None,
         description=(
-            "Projected hotel arrival computed sequentially: new flight "
-            "arrival + immigration buffer + total ground transit duration. "
-            "For a rail chain this is the arrival of the final (last-mile) "
-            "segment."
+            "Projected hotel arrival: the arrival time of the FINAL ground "
+            "leg (last-mile Grab for a rail chain, door-to-door Grab "
+            "otherwise) plus the 10-minute lobby walking buffer. It can "
+            "therefore never precede the last transport segment."
         ),
     )
     total_ground_min: int | None = Field(
         None,
         description=(
             "Total ground transit duration (minutes) between flight "
-            "arrival and the hotel, excluding the 30-minute immigration "
-            "buffer. The HospitalityAgent rebuilds the hotel ETA as "
-            "arrival + 30m + this value."
+            "arrival and the hotel lobby (includes the 10-minute lobby "
+            "walking buffer), excluding the 30-minute immigration buffer. "
+            "The HospitalityAgent prefers plan.hotel_eta directly."
         ),
     )
     rail_arrival_time: datetime | None = Field(
@@ -712,13 +716,55 @@ class TransitCalculatorAgent:
                 ktm_earliest=ktm_earliest,
             )
 
+        # Students are never routed onto a door-to-door airport Grab: their
+        # chain is strictly [rebooked KTM train] + [last-mile Grab from the
+        # rail arrival station], regardless of what the optimizer scored (an
+        # airport Grab attempt for a student is what hangs the frontend on
+        # "Rescheduling...").
+        if (
+            traveler_type == "student"
+            and state.ktm is not None
+            and not rail_closed
+            and selected_mode != "KTM"
+        ):
+            selected_mode = "KTM"
+            mode_optimized = True
+            await event_bus.publish(
+                state.trip_id,
+                self.name,
+                "CALCULATE",
+                "Student profile: concession rail enforced - the onward "
+                "chain is strictly the rebooked KTM train followed by a "
+                "last-mile Grab from the rail arrival station; a "
+                "door-to-door airport Grab is never booked for students.",
+                {"traveler_type": traveler_type,
+                 "selected_mode": selected_mode,
+                 "student_rail_enforced": True},
+            )
+            state.log_action(
+                self.name,
+                "ENFORCE_STUDENT_RAIL",
+                reasoning=(
+                    "Student profile: KTM + last-mile Grab enforced; "
+                    "door-to-door airport Grab excluded."
+                ),
+                data={"selected_mode": selected_mode},
+            )
+
         # -- Last-mile connection: never strand a rail passenger ------------
         # Whenever the KTM train is the assigned onward mode, append a
         # standard Grab leg from the rail arrival station (e.g. KL Sentral)
         # to the hotel so the journey stays door-to-door.
         last_mile: LastMileSegment | None = None
         rail_arrival_time: datetime | None = None
-        if mode_optimized and selected_mode == "KTM" and state.ktm is not None:
+        student_rail_assigned = (
+            traveler_type == "student"
+            and state.ktm is not None
+            and not rail_closed
+        )
+        if (
+            (mode_optimized and selected_mode == "KTM") or student_rail_assigned
+        ) and state.ktm is not None:
             route = (state.ktm.origin, state.ktm.destination)
             rail_departure = _next_hourly_slot(ktm_earliest)
             rail_arrival_time = rail_departure + timedelta(
@@ -775,23 +821,24 @@ class TransitCalculatorAgent:
 
         # -- Sequential hotel ETA -------------------------------------------
         # Never add the flight delay onto the original check-in time. The
-        # hotel arrival is walked leg-by-leg from the new flight arrival:
-        # flight arrival + 30m immigration + total ground transit duration
-        # (the HospitalityAgent rebuilds the same chain for the penalty).
+        # hotel ETA is STRICTLY the arrival of the FINAL ground leg plus
+        # the lobby walking buffer, so check-in can never precede the last
+        # transport segment.
         hotel_eta: datetime | None = None
         if last_mile is not None and state.ktm is not None:
-            # Rail assigned: the hotel ETA is the arrival of the final
-            # (last-mile) segment, not the flight ETA plus the delay.
+            # Rail assigned: the final ground item is the last-mile Grab;
+            # its arrival is the pickup time plus the station->hotel ride.
             route = (state.ktm.origin, state.ktm.destination)
             hotel_eta = last_mile.pickup_time + timedelta(
                 minutes=_RAIL_LASTMILE_MIN_BY_ROUTE.get(
                     route, _RAIL_LASTMILE_MIN_DEFAULT
                 )
+                + _HOTEL_LOBBY_BUFFER_MIN
             )
         elif hotel is not None:
-            # Door-to-door Grab: the airport->hotel drive is the originally
-            # planned ground chain minus the immigration + baggage buffers
-            # that are already baked into the pickup time above.
+            # Door-to-door Grab: the final ground item is the airport->hotel
+            # ride itself (the originally planned ground chain minus the
+            # immigration + baggage buffers already baked into the pickup).
             planned_ground = (
                 hotel.original_check_in - state.flight.scheduled_arrival
             )
@@ -807,7 +854,9 @@ class TransitCalculatorAgent:
                 ),
                 15,
             )
-            hotel_eta = grab_start + timedelta(minutes=drive_min)
+            hotel_eta = grab_start + timedelta(
+                minutes=drive_min + _HOTEL_LOBBY_BUFFER_MIN
+            )
 
         total_ground_min: int | None = None
         if hotel_eta is not None:
@@ -819,23 +868,25 @@ class TransitCalculatorAgent:
                 state.trip_id,
                 self.name,
                 "CALCULATE",
-                "Sequential hotel ETA projection: new flight arrival "
-                f"{_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m immigration "
-                f"+ {total_ground_min}m total ground transit => expected at "
-                f"the hotel {_fmt(hotel_eta)} (delay is NOT added to the "
-                "original check-in).",
+                "Sequential hotel ETA projection: arrival time of the FINAL "
+                f"ground leg + {_HOTEL_LOBBY_BUFFER_MIN}m lobby walk => "
+                f"expected at the hotel {_fmt(hotel_eta)} ({total_ground_min}m "
+                "total ground transit after the "
+                f"{_IMMIGRATION_BUFFER_MIN}m immigration buffer; delay is "
+                "NOT added to the original check-in).",
                 {"hotel_eta": hotel_eta.isoformat(),
                  "total_ground_min": total_ground_min,
-                 "immigration_min": _IMMIGRATION_BUFFER_MIN},
+                 "immigration_min": _IMMIGRATION_BUFFER_MIN,
+                 "lobby_buffer_min": _HOTEL_LOBBY_BUFFER_MIN},
             )
             state.log_action(
                 self.name,
                 "PROJECT_HOTEL_ETA",
                 reasoning=(
-                    f"Hotel ETA computed sequentially: arrival "
-                    f"{_fmt(arrival)} + {_IMMIGRATION_BUFFER_MIN}m "
-                    f"immigration + {total_ground_min}m ground transit => "
-                    f"{_fmt(hotel_eta)}."
+                    f"Hotel ETA = arrival of the final ground leg + "
+                    f"{_HOTEL_LOBBY_BUFFER_MIN}m lobby buffer => "
+                    f"{_fmt(hotel_eta)} ({total_ground_min}m ground transit "
+                    f"after arrival)."
                 ),
                 data={"hotel_eta": hotel_eta.isoformat(),
                       "total_ground_min": total_ground_min},
@@ -883,9 +934,9 @@ class TransitCalculatorAgent:
             )
         if hotel_eta is not None:
             reasoning += (
-                f" Hotel ETA (sequential): arrival + "
-                f"{_IMMIGRATION_BUFFER_MIN}m immigration + "
-                f"{total_ground_min}m ground transit => {_fmt(hotel_eta)}."
+                f" Hotel ETA (final ground leg + "
+                f"{_HOTEL_LOBBY_BUFFER_MIN}m lobby buffer) => "
+                f"{_fmt(hotel_eta)} ({total_ground_min}m ground transit)."
             )
         state.log_action(
             self.name,
@@ -1092,25 +1143,51 @@ class ExecutionOrchestratorAgent:
             bypassed: list[dict[str, object]] = []
             if state.grab is not None:
                 if plan.mode_optimized and plan.selected_mode == "KTM":
-                    # The mode optimizer assigned the rail leg: the existing
-                    # Grab booking stays untouched instead of being
-                    # rescheduled.
-                    await event_bus.publish(
-                        state.trip_id, self.name, "EXECUTE",
-                        "Mode optimizer assigned the rail leg: keeping the "
-                        f"pre-booked Grab ride {state.grab.booking_id} "
-                        "untouched instead of rescheduling it.",
-                        {"provider": "GRAB", "outcome": "BYPASSED",
-                         "reason": "mode_optimizer"},
-                    )
-                    state.log_action(
-                        self.name, "SKIP_GRAB",
-                        reasoning=(
-                            f"Rail selected by the mode optimizer; Grab "
-                            f"{state.grab.booking_id} left untouched."
-                        ),
-                        data={"booking_id": state.grab.booking_id},
-                    )
+                    if plan.last_mile is not None:
+                        # Rail chain assigned (student, or any rail-winning
+                        # profile): the door-to-door airport pickup is
+                        # EXCLUDED - the pre-booked Grab ride is rebooked
+                        # below as the station -> hotel last-mile leg, so a
+                        # Grab from KLIA is never dispatched.
+                        await event_bus.publish(
+                            state.trip_id, self.name, "EXECUTE",
+                            "Rail chain assigned: the pre-booked Grab ride "
+                            f"{state.grab.booking_id} is rebooked as the "
+                            f"last-mile ride from {plan.last_mile.origin} "
+                            "to the hotel; the door-to-door airport pickup "
+                            "is excluded.",
+                            {"provider": "GRAB", "outcome": "BYPASSED",
+                             "reason": "last_mile_repurpose"},
+                        )
+                        state.log_action(
+                            self.name, "REPURPOSE_GRAB_LAST_MILE",
+                            reasoning=(
+                                f"Rail assigned; Grab {state.grab.booking_id} "
+                                f"rebooked from {plan.last_mile.origin} as "
+                                "the last-mile leg (no airport Grab)."
+                            ),
+                            data={"booking_id": state.grab.booking_id},
+                        )
+                    else:
+                        # The mode optimizer assigned the rail leg without a
+                        # last-mile connection: the existing Grab booking
+                        # stays untouched.
+                        await event_bus.publish(
+                            state.trip_id, self.name, "EXECUTE",
+                            "Mode optimizer assigned the rail leg: keeping the "
+                            f"pre-booked Grab ride {state.grab.booking_id} "
+                            "untouched instead of rescheduling it.",
+                            {"provider": "GRAB", "outcome": "BYPASSED",
+                             "reason": "mode_optimizer"},
+                        )
+                        state.log_action(
+                            self.name, "SKIP_GRAB",
+                            reasoning=(
+                                f"Rail selected by the mode optimizer; Grab "
+                                f"{state.grab.booking_id} left untouched."
+                            ),
+                            data={"booking_id": state.grab.booking_id},
+                        )
                     bypassed.append({"provider": "GRAB", "outcome": "BYPASSED"})
                 else:
                     tasks.append(self._exec_grab(client, state, plan))
@@ -1186,6 +1263,11 @@ class ExecutionOrchestratorAgent:
                     tasks.append(
                         self._exec_ktm(client, state, plan, force_ktm_soldout)
                     )
+            # Last-mile connection: whenever a rail chain is assigned the
+            # final ground leg (station -> hotel Grab) is booked too, so the
+            # traveler is never stranded at the rail arrival station.
+            if plan.last_mile is not None and state.grab is not None:
+                tasks.append(self._exec_last_mile(client, state, plan))
             results = await asyncio.gather(*tasks)
         return [*bypassed, *results]
 
@@ -1254,6 +1336,80 @@ class ExecutionOrchestratorAgent:
                 data={"booking_id": booking_id},
             )
             return {"provider": "GRAB", "outcome": "FAILED"}
+
+    async def _exec_last_mile(
+        self,
+        client: httpx.AsyncClient,
+        state: PassengerTripState,
+        plan: TransitPlan,
+    ) -> dict[str, object]:
+        """Book the station -> hotel last-mile Grab (the final ground leg).
+
+        Reuses the traveler's existing ride booking via the mock reschedule
+        endpoint, re-routing its pickup to the rail arrival station (e.g.
+        KL Sentral) at the last-mile pickup time so the rail chain ends
+        door-to-door at the hotel.
+        """
+
+        assert state.grab is not None and plan.last_mile is not None
+        last_mile = plan.last_mile
+        booking_id = state.grab.booking_id
+        payload = {
+            "ride_booking_id": booking_id,
+            "new_pickup_time": last_mile.pickup_time.isoformat(),
+            "pickup_location": last_mile.origin,
+            "passenger_name": state.passenger.name,
+            "service_tier": last_mile.service_tier,
+            "night_fare": False,
+        }
+        try:
+            resp = await client.post("/api/mock/grab/reschedule", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            start = datetime.fromisoformat(data["driver_dispatch_window_start"])
+            end = datetime.fromisoformat(data["driver_dispatch_window_end"])
+            state.grab.pickup_window_start = start
+            state.grab.pickup_window_end = end
+            state.grab.pickup_location = last_mile.origin
+            trip_grab = mock_store.TRIPS[state.trip_id]["grab"]
+            trip_grab["pickup_time"] = start
+            trip_grab["pickup_location"] = last_mile.origin
+
+            await event_bus.publish(
+                state.trip_id, self.name, "EXECUTE",
+                f"Rebooking the last-mile Grab from {last_mile.origin} to "
+                f"{last_mile.destination} at {_fmt(last_mile.pickup_time)} "
+                f"(ride {booking_id}, {last_mile.service_tier} tier).",
+                {"provider": "GRAB",
+                 "last_mile": True,
+                 "origin": last_mile.origin,
+                 "destination": last_mile.destination,
+                 "new_pickup": last_mile.pickup_time.isoformat(),
+                 "service_tier": last_mile.service_tier},
+            )
+            state.log_action(
+                self.name, "REBOOK_LAST_MILE_GRAB",
+                reasoning=(
+                    f"Last-mile Grab {booking_id} rebooked from "
+                    f"{last_mile.origin} to {last_mile.destination} at "
+                    f"{_fmt(last_mile.pickup_time)}."
+                ),
+                data={"booking_id": booking_id, "raw": data},
+            )
+            return {"provider": "GRAB", "outcome": "OK", "last_mile": True}
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            await event_bus.publish(
+                state.trip_id, self.name, "ALERT",
+                f"Last-mile Grab booking failed for {booking_id}: {exc}. "
+                "Alerting passenger.",
+                {"provider": "GRAB", "last_mile": True, "error": str(exc)},
+            )
+            state.log_action(
+                self.name, "REBOOK_LAST_MILE_GRAB_FAILED",
+                reasoning=f"Last-mile Grab API error: {exc}",
+                data={"booking_id": booking_id},
+            )
+            return {"provider": "GRAB", "outcome": "FAILED", "last_mile": True}
 
     async def _exec_ktm(
         self,

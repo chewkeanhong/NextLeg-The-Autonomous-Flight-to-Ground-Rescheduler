@@ -5,9 +5,9 @@ their hotel's original check-in time. It:
 
 1. Queries the relational DB for the hotel booking and linked user/flight.
 2. Computes the minimum financial penalty (hours * hourly_rate) against a
-   sequentially projected hotel arrival: new flight arrival + immigration
-   buffer (30m) + total ground transit duration (never the original
-   check-in plus the flight delay).
+   sequentially projected hotel arrival: the arrival of the FINAL ground
+   leg from the latest transit plan plus a small lobby walking buffer
+   (never the original check-in plus the flight delay).
 3. Applies cost-bounded autonomy: penalties within the traveler's
    ``auto_approve_limit`` read from the SQLite user record are
    auto-approved (the database value is the strict threshold - no
@@ -51,8 +51,14 @@ logger = logging.getLogger("nextleg.hospitality_agent")
 _MYT = timezone(timedelta(hours=8), name="MYT")
 
 # Immigration buffer (minutes) between touchdown and the start of the ground
-# transit chain; the hotel ETA is built as ETA + this + total ground transit.
+# transit chain; used only for the fallback projection when no transit plan
+# exists yet.
 _IMMIGRATION_BUFFER_MIN = 30
+
+# Walking buffer (minutes) from stepping out of the final ground vehicle to
+# the hotel lobby; mirrors the agent engine so the fallback projection lands
+# at the same place as plan.hotel_eta.
+_HOTEL_LOBBY_BUFFER_MIN = 10
 
 
 def _as_aware(value: datetime) -> datetime:
@@ -134,33 +140,33 @@ class HospitalityAgent:
         flight_pnr = flight.pnr if flight else "UNKNOWN"
 
         # The hotel cares about when the guest reaches the PROPERTY, not when
-        # the flight lands. Build the property arrival SEQUENTIALLY - new
-        # flight arrival + 30m immigration buffer + total ground transit
-        # duration - instead of adding the flight delay to the original
-        # check-in time.
-        planned_ground = (
-            hotel.original_check_in - flight.scheduled_arrival
-            if flight is not None
-            else timedelta(0)
-        )
+        # the flight lands. The new hotel ETA is STRICTLY the arrival time of
+        # the FINAL item in the ground-legs chain plus a small lobby walking
+        # buffer - the transit engine publishes that exact projection as
+        # ``plan.hotel_eta``, so trust it directly instead of re-deriving
+        # from the original check-in plus the flight delay.
         plan = get_latest_plan(flight_pnr)
-        if plan is not None and plan.total_ground_min is not None:
-            # Assigned transit legs define the ground duration; for a rail
-            # chain this ends at the arrival of the final (last-mile)
-            # segment.
-            ground_transit = timedelta(minutes=plan.total_ground_min)
+        if plan is not None and plan.hotel_eta is not None:
+            expected_arrival = plan.hotel_eta
         else:
             # No transit plan yet: project the originally planned ground
-            # chain minus the immigration buffer that is added explicitly.
+            # chain (check-in minus flight arrival) onto the new ETA, and
+            # add the lobby buffer so the projection ends at the lobby door.
+            planned_ground = (
+                hotel.original_check_in - flight.scheduled_arrival
+                if flight is not None
+                else timedelta(0)
+            )
             ground_transit = max(
                 planned_ground - timedelta(minutes=_IMMIGRATION_BUFFER_MIN),
                 timedelta(0),
             )
-        expected_arrival = (
-            new_flight_eta
-            + timedelta(minutes=_IMMIGRATION_BUFFER_MIN)
-            + ground_transit
-        )
+            expected_arrival = (
+                new_flight_eta
+                + timedelta(minutes=_IMMIGRATION_BUFFER_MIN)
+                + ground_transit
+                + timedelta(minutes=_HOTEL_LOBBY_BUFFER_MIN)
+            )
 
         # ------------------------------------------------------------------
         # 2) Cost Logic: compute the penalty.
