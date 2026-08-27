@@ -44,11 +44,11 @@ from app.config import settings
 from app.database import async_session_factory
 from app.models.db_models import FlightBooking, HotelBooking, User
 from app.services import mock_store
-from app.services.agent_engine import run_trip_agent_loop
+from app.services.agent_engine import clear_latest_plan, run_trip_agent_loop
 from app.services.atlas_service import atlas_service
 from app.services.event_bus import event_bus
 from app.services.hospitality_agent import hospitality_agent
-from app.services.approval_gate import ApprovalSuperseded
+from app.services.approval_gate import ApprovalSuperseded, approval_gate
 from app.services.traveler_prefs import (
     effective_backend_traveler_type,
     get_prefs,
@@ -84,6 +84,11 @@ _PINNED_DISRUPTIONS: dict[str, dict[str, Any]] = {}
 
 #: Whether the forced first scan has already run this process.
 _first_scan_done = False
+
+#: Whether the 30s countdown to the first forced disruption has been armed
+#: for the CURRENT eligible window (cold boot, or since the last reset).
+#: Deliberately NOT set at process boot - see arm_on_first_connect.
+_scan_armed = False
 
 #: The background scheduler singleton, started from the FastAPI lifespan.
 scheduler = AsyncIOScheduler(timezone="UTC")
@@ -359,8 +364,84 @@ async def replan_trip(pnr: str) -> dict[str, Any]:
              owner.auto_approve_limit if owner is not None else None
          )},
     )
+    # Start the new plan from a clean ground-leg baseline - not whatever
+    # mutations the PREVIOUS profile's plan left behind (e.g. a student
+    # plan repurposing the Grab pickup location to a rail station), so
+    # switching profiles repeatedly always gives deterministic, correct
+    # results instead of compounding stale state across re-plans.
+    mock_store.reset_ground_legs(pnr)
     disruption = await run_disruption_pipeline(booking)
     return {"replanned": True, **disruption}
+
+
+# ---------------------------------------------------------------------------
+# Demo reset (dashboard "Simulate Disruption" button, re-armed)
+# ---------------------------------------------------------------------------
+
+
+async def reset_demo_trip() -> dict[str, Any]:
+    """Restore the active demo trip to a pristine on-time state.
+
+    Reproduces a cold process start exactly, without restarting the
+    backend: on-time dashboard now, one guaranteed autonomous disruption
+    ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` later. This clears every piece
+    of process-local state a prior run left behind:
+
+    * SQLite ``FlightBooking.current_status`` back to ``ON_TIME``.
+    * The in-memory Atlas sandbox (all trips, not only the active one - it's
+      a single shared store and a full reset is harmless here).
+    * The disruption pin + already-disrupted marker for this PNR.
+    * The cached transit plan (else the itinerary endpoint would keep
+      reporting the previous run's assigned legs).
+    * Any hotel-penalty approval left paused mid-negotiation.
+    * The event bus history for this trip, so a reconnecting client replays
+      nothing from the previous run instead of instantly re-showing a
+      "disrupted" trace for a flight that is, again, on time.
+
+    ...and then re-arms the scheduler (:func:`_arm_scan_job`) so the very
+    next tick, exactly ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` away, is
+    forced - the same guarantee a fresh boot gives. If
+    ``NEXTLEG_SIMULATION_ENABLED=false`` the job is still (re)armed but
+    never fires, since the scheduler itself was never started; the trip
+    just stays on-time until the manual trigger endpoint is called.
+
+    Returns a summary dict with ``reset`` (bool) and the ``pnr`` touched.
+    """
+
+    pnr = ACTIVE_TRIP_PNR
+
+    async with async_session_factory() as session:
+        result = await session.execute(
+            select(FlightBooking).where(FlightBooking.pnr == pnr)
+        )
+        booking = result.scalar_one_or_none()
+        if booking is not None:
+            booking.current_status = "ON_TIME"
+            await session.commit()
+
+    mock_store.reset_store()
+    DISRUPTED_PNRS.discard(pnr)
+    _PINNED_DISRUPTIONS.pop(pnr, None)
+    clear_latest_plan(pnr)
+    for hotel_booking_id in list(approval_gate.pending_ids()):
+        approval_gate.supersede(hotel_booking_id)
+    event_bus.clear(pnr)
+    # Arm immediately (not lazily on next connect, unlike cold boot): a
+    # reset is only ever triggered from the dashboard's Reset button, which
+    # means a viewer is actively looking at the page RIGHT NOW - that IS
+    # the "someone is watching" moment arm_on_first_connect exists to wait
+    # for at boot, so there's nothing to defer here.
+    global _scan_armed
+    _scan_armed = True
+    _arm_scan_job()
+
+    logger.info(
+        "Demo trip %s reset to a pristine on-time state; next disruption "
+        "forced in %ss.",
+        pnr,
+        settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
+    )
+    return {"reset": True, "pnr": pnr}
 
 
 # ---------------------------------------------------------------------------
@@ -431,35 +512,87 @@ async def _scan_active_flights() -> None:
         logger.exception("Environment scan job failed")
 
 
-def start_scheduler() -> None:
-    """Register the scan job and start the background scheduler.
+def _arm_scan_job(delay_seconds: float | None = None) -> None:
+    """(Re)register the scan job so its very next tick fires forced.
 
-    The first scan fires ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` after
-    startup (forced, targeting the single active trip ATLASKL1) so demos get
-    a clean on-time dashboard before the first disruption; later ticks stay
-    probability-gated.
+    Used both at application startup and by :func:`reset_demo_trip` - in
+    both cases the outcome must be identical: a clean on-time dashboard,
+    then a guaranteed (probability-gate-bypassed) disruption exactly
+    ``delay_seconds`` later, with every subsequent tick reverting to the
+    normal probability-gated cadence. ``replace_existing=True`` lets this
+    safely re-arm a job that's already registered (a reset while the
+    scheduler is running), not just create the first one.
     """
 
-    if scheduler.get_job(JOB_ID) is None:
-        first_scan_at = datetime.now(timezone.utc) + timedelta(
-            seconds=settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS
-        )
-        scheduler.add_job(
-            _scan_active_flights,
-            trigger=IntervalTrigger(
-                seconds=settings.SIMULATION_SCAN_INTERVAL_SECONDS,
-                start_date=first_scan_at,
-            ),
-            id=JOB_ID,
-            name="Autonomous environment scan",
-            max_instances=1,
-            coalesce=True,
-        )
+    global _first_scan_done
+    _first_scan_done = False
+    delay = (
+        delay_seconds
+        if delay_seconds is not None
+        else settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS
+    )
+    first_scan_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+    scheduler.add_job(
+        _scan_active_flights,
+        trigger=IntervalTrigger(
+            seconds=settings.SIMULATION_SCAN_INTERVAL_SECONDS,
+            start_date=first_scan_at,
+        ),
+        id=JOB_ID,
+        name="Autonomous environment scan",
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+
+
+def start_scheduler() -> None:
+    """Start the background scheduler engine.
+
+    Deliberately does NOT arm the scan job yet. Anchoring the "disruption in
+    SIMULATION_FIRST_SCAN_DELAY_SECONDS" countdown to process-boot time only
+    works if a viewer opens the dashboard within that window - in practice
+    the backend is very often started well before anyone actually looks
+    (a developer launching it ahead of time, a demo rehearsal, this exact
+    development session), so the countdown would silently expire unwatched
+    and the dashboard would just show an already-disrupted flight the first
+    time someone opens it - exactly the "why isn't it on-time" complaint
+    this design avoids. The job is armed lazily instead, the moment a
+    client first connects to the active trip's stream - see
+    :func:`arm_on_first_connect`, called from the WebSocket/SSE handlers -
+    so the countdown always starts from when someone is actually watching.
+    """
+
     scheduler.start()
     logger.info(
-        "Environment simulator started: first scan in %ss, then every %ss.",
+        "Environment simulator started (armed on first client connection; "
+        "then %ss until the first forced disruption, %ss between scans "
+        "thereafter).",
         settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
         settings.SIMULATION_SCAN_INTERVAL_SECONDS,
+    )
+
+
+def arm_on_first_connect(trip_id: str) -> None:
+    """Start the disruption countdown the moment a viewer actually connects.
+
+    A no-op unless ALL of: this is the single active demo trip, it hasn't
+    already been armed for the current window (cold boot, or since the
+    last :func:`reset_demo_trip`), and it hasn't already been disrupted.
+    Safe to call on every connection (including reconnects) - only the
+    first eligible call in a window does anything.
+    """
+
+    global _scan_armed
+    if _scan_armed or trip_id != ACTIVE_TRIP_PNR or trip_id in DISRUPTED_PNRS:
+        return
+    _scan_armed = True
+    _arm_scan_job()
+    logger.info(
+        "Environment simulator armed by first client connection for %s: "
+        "forced disruption in %ss.",
+        trip_id,
+        settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
     )
 
 

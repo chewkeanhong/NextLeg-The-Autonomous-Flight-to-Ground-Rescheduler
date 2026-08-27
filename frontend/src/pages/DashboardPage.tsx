@@ -12,8 +12,8 @@ import {
 } from "../context/UserContext";
 import { useAgentStream } from "../hooks/useAgentStream";
 import { deriveItinerary, emptySnapshot } from "../lib/deriveItinerary";
-import { getItinerary, saveTravelerPrefs } from "../lib/api";
-import { ACTIVE_USER_ID, TRIP_ID } from "../config";
+import { getItinerary, resetDemoTrip, saveTravelerPrefs } from "../lib/api";
+import { ACTIVE_USER_ID, TRIP_ID, TRIP_ID_OVERRIDDEN } from "../config";
 import type { Itinerary } from "../types";
 
 /**
@@ -53,7 +53,10 @@ export function DashboardPage() {
     try {
       const data = await getItinerary(ACTIVE_USER_ID);
       setBase(data);
-      if (data.trip_id) setTripId(data.trip_id);
+      // Respect an explicit VITE_TRIP_ID override (e.g. to watch a
+      // sandbox-only demo trip like ATLASNRT1 that has no DB itinerary of
+      // its own) instead of always snapping to the active user's own PNR.
+      if (data.trip_id && !TRIP_ID_OVERRIDDEN) setTripId(data.trip_id);
     } catch (err) {
       // Non-fatal: the panel shows an "unavailable" placeholder.
       console.error("Failed to load itinerary:", err);
@@ -128,6 +131,41 @@ export function DashboardPage() {
     markRescheduled();
   }, [dismissTransportNotice, setHasAcknowledgedReschedule, markRescheduled]);
 
+  // "Reset Demo" button: reproduces a cold backend start without actually
+  // restarting it. A fresh process always shows a clean on-time trip and
+  // then a guaranteed autonomous disruption ~SIMULATION_FIRST_SCAN_DELAY_
+  // SECONDS later; this button re-arms that exact same timer server-side
+  // (see reset_demo_trip / _arm_scan_job) so a presenter can replay the
+  // whole "clean state -> autonomous thunderstorm pop-up -> reschedule"
+  // story as many times as they want. The resulting DISRUPTION_DETECTED
+  // event arrives over the existing WebSocket stream on its own once the
+  // timer fires - no manual re-trigger call needed here.
+  const [resetting, setResetting] = useState(false);
+  const [resetNote, setResetNote] = useState<string | null>(null);
+
+  const handleReset = useCallback(async () => {
+    setResetting(true);
+    setResetNote(null);
+    try {
+      const result = await resetDemoTrip();
+      // Wipe the local trace and the acknowledged/rescheduled UX flags so
+      // the panel and modal behave exactly like a fresh process start.
+      clear();
+      setAcknowledgedKey(null);
+      setHasAcknowledgedReschedule(false);
+      await loadItinerary();
+      setResetNote(
+        `Reset — next disruption fires automatically in ~${result.next_disruption_seconds}s.`
+      );
+    } catch (err) {
+      setResetNote(
+        err instanceof Error ? err.message : "Reset request failed."
+      );
+    } finally {
+      setResetting(false);
+    }
+  }, [clear, loadItinerary, setHasAcknowledgedReschedule]);
+
   return (
     <div className="flex h-full flex-col">
       <Header connection={status} />
@@ -160,10 +198,26 @@ export function DashboardPage() {
               </span>
             </div>
           </div>
-          <RegionClocks
-            origin={base?.flight.origin ?? null}
-            destination={base?.flight.destination ?? null}
-          />
+          <div className="flex flex-col items-start gap-2 sm:items-end">
+            <RegionClocks
+              origin={base?.flight.origin ?? null}
+              destination={base?.flight.destination ?? null}
+            />
+            <button
+              type="button"
+              onClick={handleReset}
+              disabled={resetting}
+              title="Reset this trip to on-time and re-arm the autonomous disruption timer — identical to a fresh start."
+              className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {resetting ? "RESETTING…" : "RESET"}
+            </button>
+            {resetNote && (
+              <p className="max-w-[220px] text-right text-[11px] text-slate-500">
+                {resetNote}
+              </p>
+            )}
+          </div>
         </div>
 
         {/* Two-column dashboard */}

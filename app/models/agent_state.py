@@ -72,6 +72,48 @@ class KTMBookingState(BaseModel):
     destination: str
 
 
+class ConnectingFlightState(BaseModel):
+    """A booked onward flight the passenger must connect to at arrival.
+
+    Distinct from the ground legs (:class:`GrabBookingState`,
+    :class:`KTMBookingState`): this is a second *flight* segment. When the
+    inbound delay eats into the minimum connection time,
+    :class:`app.services.agent_engine.FlightRebookingAgent` autonomously
+    rebooks it through the real (Sandbox) Atlas Flight Booking API rather
+    than the ground-transit mock providers.
+    """
+
+    booking_ref: str = Field(..., description="Internal reference for this leg.")
+    flight_number: str
+    origin: str = Field(..., description="Connecting airport (== inbound arrival).")
+    destination: str
+    scheduled_departure: datetime
+    passenger_display_name: str = "Traveler"
+
+
+class FlightRebookingResult(BaseModel):
+    """Outcome of an autonomous, live Atlas connecting-flight rebooking."""
+
+    triggered: bool = Field(
+        False, description="True once the missed-connection check fired."
+    )
+    outcome: str = Field(
+        "NOT_TRIGGERED",
+        description="NOT_TRIGGERED | BOOKED | UNAVAILABLE | FAILED.",
+    )
+    reasoning: str = ""
+    new_flight_number: str | None = None
+    new_departure: datetime | None = None
+    new_arrival: datetime | None = None
+    price: float | None = None
+    currency: str | None = None
+    #: Fields populated only on a real, live Atlas Sandbox booking - proof
+    #: this was not a mock call.
+    atlas_order_no: str | None = None
+    atlas_airline_pnr: str | None = None
+    atlas_ticket_number: str | None = None
+
+
 class AgentAction(BaseModel):
     """A single autonomous decision recorded in the trip's action log."""
 
@@ -111,6 +153,17 @@ class PassengerTripState(BaseModel):
     flight: FlightLegState
     grab: GrabBookingState | None = None
     ktm: KTMBookingState | None = None
+    connecting_flight: ConnectingFlightState | None = Field(
+        None,
+        description=(
+            "Booked onward flight at the arrival airport, if any. Presence "
+            "of this field is what makes FlightRebookingAgent evaluate a "
+            "missed-connection rebooking through the real Atlas API."
+        ),
+    )
+    flight_rebooking: FlightRebookingResult | None = Field(
+        None, description="Result of the FlightRebookingAgent, once it runs."
+    )
 
     action_log: list[AgentAction] = Field(
         default_factory=list,
@@ -119,6 +172,14 @@ class PassengerTripState(BaseModel):
     final_status: str = Field(
         "PENDING",
         description="HEALED, PARTIAL, NO_ACTION, or FAILED once the loop ends.",
+    )
+    passenger_notification: str | None = Field(
+        None,
+        description=(
+            "Final passenger-facing summary. Generated live by Qwen "
+            "(Alibaba Cloud DashScope) when configured, else a "
+            "deterministic template - see app.services.ai_reasoning."
+        ),
     )
 
     def log_action(

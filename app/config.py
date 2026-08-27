@@ -91,6 +91,106 @@ class Settings:
         os.getenv("NEXTLEG_SIMULATION_DELAY_MAX_MINUTES", "120")
     )
 
+    # ------------------------------------------------------------------
+    # Atlas Flight Booking CLI (real, live Atlas API integration)
+    # ------------------------------------------------------------------
+    # When a disruption is severe enough to break a passenger's onward flight
+    # connection, the FlightRebookingAgent shells out to the real
+    # `atlas-flight` CLI (search -> verify -> order create -> pay) instead of
+    # the in-memory sandbox used for ground-transit legs. This is genuine,
+    # live Atlas API traffic - not a mock.
+
+    #: Executable name/path for the Atlas Flight Booking CLI. Defaults to
+    #: relying on PATH (``uv tool install atlas-flight-booking`` puts it
+    #: there). Override with an absolute path if the CLI is not on PATH for
+    #: the process running uvicorn.
+    ATLAS_FLIGHT_CLI_PATH: str = os.getenv("NEXTLEG_ATLAS_FLIGHT_CLI_PATH", "atlas-flight")
+
+    #: Timeout (seconds) for a single Atlas CLI invocation. ``order pay`` can
+    #: itself poll ticketing status for up to 120s per the CLI contract, so
+    #: this stays generous; the call runs off the event loop thread
+    #: (asyncio.to_thread) so a slow call never blocks other requests.
+    ATLAS_CLI_TIMEOUT_SECONDS: float = float(
+        os.getenv("NEXTLEG_ATLAS_CLI_TIMEOUT_SECONDS", "150")
+    )
+
+    #: Master switch for the live Atlas rebooking capability. When the CLI is
+    #: missing, unauthorized, or this is False, the FlightRebookingAgent
+    #: degrades to an ALERT event instead of raising - a demo never crashes
+    #: because Atlas access is unavailable at that moment.
+    ATLAS_LIVE_BOOKING_ENABLED: bool = os.getenv(
+        "NEXTLEG_ATLAS_LIVE_BOOKING_ENABLED", "true"
+    ).lower() in {"1", "true", "yes", "on"}
+
+    #: Safety rail: the FlightRebookingAgent forces the CLI onto this
+    #: environment before every autonomous search/order/pay sequence, no
+    #: matter what the CLI was last left on. An autonomous agent must never
+    #: be able to spend real money without a human in the loop, so this
+    #: stays "sandbox" - it is intentionally not read from the environment.
+    ATLAS_AUTONOMOUS_BOOKING_ENVIRONMENT: str = "sandbox"
+
+    #: Minimum connection time (minutes) a passenger needs at the connecting
+    #: airport. If the disrupted arrival leaves less than this before a
+    #: booked onward flight's departure, the connection is considered missed
+    #: and the FlightRebookingAgent searches for a replacement.
+    MIN_CONNECTION_MINUTES: int = int(
+        os.getenv("NEXTLEG_MIN_CONNECTION_MINUTES", "60")
+    )
+
+    # ------------------------------------------------------------------
+    # Alibaba Cloud DashScope (Qwen) - genuine LLM reasoning
+    # ------------------------------------------------------------------
+    # Used to generate passenger-facing explanations and the hotel late
+    # check-in message. Optional: when no API key is configured (or the call
+    # fails), every caller falls back to the existing deterministic
+    # f-string templates, so the app never depends on it to function.
+
+    #: DashScope API key. Get one from the Alibaba Cloud Model Studio
+    #: console (free tier / hackathon credits). Leave unset to run without
+    #: live LLM reasoning.
+    DASHSCOPE_API_KEY: str = os.getenv("NEXTLEG_DASHSCOPE_API_KEY", "")
+
+    #: OpenAI-compatible DashScope endpoint. Use the CN base URL
+    #: (https://dashscope.aliyuncs.com/compatible-mode/v1) instead if your
+    #: key was issued in the China region.
+    DASHSCOPE_BASE_URL: str = os.getenv(
+        "NEXTLEG_DASHSCOPE_BASE_URL",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    )
+
+    #: Qwen model id used for reasoning calls.
+    DASHSCOPE_MODEL: str = os.getenv("NEXTLEG_DASHSCOPE_MODEL", "qwen-plus")
+
+    #: Timeout (seconds) for a single DashScope call.
+    DASHSCOPE_TIMEOUT_SECONDS: float = float(
+        os.getenv("NEXTLEG_DASHSCOPE_TIMEOUT_SECONDS", "20")
+    )
+
+    @property
+    def AI_REASONING_ENABLED(self) -> bool:
+        """True once a DashScope key is configured."""
+
+        return bool(self.DASHSCOPE_API_KEY)
+
+    # ------------------------------------------------------------------
+    # Ground-transit routing (real driving distance/duration)
+    # ------------------------------------------------------------------
+    # Used only for the road (Grab) legs of a ground-transit plan - see
+    # app/services/routing.py for why the KTM rail legs deliberately do not
+    # use this. The public OSRM demo server needs no API key.
+
+    #: Master switch. When False, every routing call short-circuits to
+    #: `None` and callers fall back to their fixed-buffer estimate - the
+    #: same degrade path a network failure would take.
+    GROUND_ROUTING_ENABLED: bool = os.getenv(
+        "NEXTLEG_GROUND_ROUTING_ENABLED", "true"
+    ).lower() in {"1", "true", "yes", "on"}
+
+    #: Timeout (seconds) for a single OSRM request.
+    GROUND_ROUTING_TIMEOUT_SECONDS: float = float(
+        os.getenv("NEXTLEG_GROUND_ROUTING_TIMEOUT_SECONDS", "8")
+    )
+
 
 #: Singleton settings instance imported across the app.
 settings = Settings()

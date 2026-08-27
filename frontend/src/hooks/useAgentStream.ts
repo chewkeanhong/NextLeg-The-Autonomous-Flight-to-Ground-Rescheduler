@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildWsUrl } from "../config";
+import { getPendingApproval } from "../lib/api";
 import type {
   ConnectionStatus,
   HumanApprovalRequest,
@@ -72,6 +73,24 @@ export function useAgentStream(tripId: string): UseAgentStream {
   const clear = useCallback(() => setEvents([]), []);
   const resolveApproval = useCallback(() => setPendingApproval(null), []);
 
+  // Definitive "is anything genuinely still paused?" check - catches a
+  // REQUIRES_HUMAN_APPROVAL request this client never saw live: it was on
+  // a different page (e.g. Settings) when a profile-change re-plan
+  // produced it, so the event only ever exists as replayed history, which
+  // deliberately never reopens the modal on its own (the request it refers
+  // to might already be resolved). Run once per (re)connect, after replay
+  // has settled, so a genuinely open request still gets surfaced.
+  const checkPendingApproval = useCallback(async () => {
+    try {
+      const pending = await getPendingApproval(tripId);
+      if (!disposedRef.current && pending) setPendingApproval(pending);
+    } catch {
+      // Best-effort: if the check itself fails, we simply fall back to
+      // whatever the live event stream provides - never let this break
+      // the connection.
+    }
+  }, [tripId]);
+
   const appendEvent = useCallback((raw: unknown, replayed: boolean) => {
     // Tolerate malformed frames without tearing the stream down.
     if (!raw || typeof raw !== "object") return;
@@ -139,6 +158,7 @@ export function useAgentStream(tripId: string): UseAgentStream {
       // stuck in "replaying" (which would suppress live disruption modals).
       window.setTimeout(() => {
         replayingRef.current = false;
+        void checkPendingApproval();
       }, 2000);
       setStatus("open");
     };
@@ -150,6 +170,7 @@ export function useAgentStream(tripId: string): UseAgentStream {
         };
         if (parsed.control === "REPLAY_END") {
           replayingRef.current = false;
+          void checkPendingApproval();
           return;
         }
         appendEvent(parsed, replayingRef.current);
@@ -169,7 +190,7 @@ export function useAgentStream(tripId: string): UseAgentStream {
         if (!disposedRef.current) connect();
       }, RECONNECT_DELAY_MS);
     };
-  }, [tripId, appendEvent]);
+  }, [tripId, appendEvent, checkPendingApproval]);
 
   useEffect(() => {
     disposedRef.current = false;

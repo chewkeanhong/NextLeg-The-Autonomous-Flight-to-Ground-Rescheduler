@@ -21,6 +21,7 @@ from app.config import settings
 from app.services.environment_simulation import (
     DISRUPTED_PNRS,
     scheduler,
+    reset_demo_trip,
     run_environment_scan,
 )
 
@@ -93,6 +94,43 @@ async def trigger_environment_scan() -> EnvironmentScanResponse:
         cause=result.get("cause"),
         delay_minutes=result.get("delay_minutes"),
         stream_ws=f"/api/ws/trip-stream/{pnr}",
+    )
+
+
+class ResetResponse(BaseModel):
+    """Result of a demo reset."""
+
+    reset: bool
+    pnr: str
+    next_disruption_seconds: int = Field(
+        ...,
+        description=(
+            "The re-armed scheduler will force a disruption this many "
+            "seconds from now - identical to a cold process start."
+        ),
+    )
+
+
+@router.post(
+    "/environment/reset",
+    response_model=ResetResponse,
+    summary="Reset the demo trip to on-time and re-arm the 30s auto-disruption",
+)
+async def reset_environment() -> ResetResponse:
+    """Reproduce a cold start without restarting the backend.
+
+    Clears all disruption state (SQLite status, sandbox data, cached plan,
+    event history) back to a pristine on-time trip, and re-arms the
+    background scheduler so the very next tick - exactly
+    ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` away - is a guaranteed,
+    probability-gate-bypassed disruption. No further action is needed; the
+    dashboard's DISRUPTION_DETECTED overlay raises on its own when it fires.
+    """
+
+    result = await reset_demo_trip()
+    return ResetResponse(
+        **result,
+        next_disruption_seconds=settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
     )
 
 

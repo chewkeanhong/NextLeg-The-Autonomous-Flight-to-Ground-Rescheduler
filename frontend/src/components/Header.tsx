@@ -41,7 +41,9 @@ export function Header({ connection }: HeaderProps) {
           <h1 className="text-lg font-semibold leading-tight tracking-tight">
             NextLeg
           </h1>
-          <p className="text-xs text-slate-400">TripHeal AI Dashboard</p>
+          <p className="text-xs text-slate-400">
+            The Autonomous Flight-to-Ground Rescheduler
+          </p>
         </div>
       </div>
 

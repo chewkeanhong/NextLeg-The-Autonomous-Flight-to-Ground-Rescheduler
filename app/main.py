@@ -18,6 +18,7 @@ from app.config import settings
 from app.database import init_db
 from app.routers import (
     approval_router,
+    atlas_live_router,
     environment_router,
     events_router,
     grab_router,
@@ -65,6 +66,7 @@ app.include_router(events_router)
 app.include_router(hospitality_router)
 app.include_router(approval_router)
 app.include_router(itinerary_router)
+app.include_router(atlas_live_router)
 
 
 @app.get("/health", tags=["system"], summary="Liveness/readiness probe")

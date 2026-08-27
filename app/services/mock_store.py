@@ -143,6 +143,48 @@ def _seed_trips() -> dict[str, dict[str, Any]]:
                 "passenger_count": 1,
             },
         },
+        # ------------------------------------------------------------------
+        # Flight-to-flight fixture: no ground legs. A big enough delay makes
+        # the passenger miss their already-booked onward connecting flight
+        # (NRT -> KIX), and FlightRebookingAgent autonomously rebooks it
+        # through the REAL, live Atlas Flight Booking API (Sandbox
+        # environment) - search -> verify -> order -> pay - rather than the
+        # ground-transit mocks the other fixtures exercise. NRT/KIX is used
+        # because it is Atlas's own documented Sandbox rehearsal route.
+        # ------------------------------------------------------------------
+        "ATLASNRT1": {
+            "passenger": {
+                "passenger_id": "PAX-4001",
+                "name": "H. Tanaka",
+                "contact": "h.tanaka@example.com",
+                "student": False,
+                "luggage_count": 1,
+            },
+            "flight": {
+                "pnr": "ATLASNRT1",
+                "flight_number": "JL061",
+                "origin": "LAX",
+                "destination": "NRT",
+                "status": "ON_TIME",
+                "scheduled_departure": datetime(2026, 9, 9, 11, 5, tzinfo=_JST),
+                "estimated_departure": datetime(2026, 9, 9, 11, 5, tzinfo=_JST),
+                "scheduled_arrival": datetime(2026, 9, 10, 6, 0, tzinfo=_JST),
+                "estimated_arrival": datetime(2026, 9, 10, 6, 0, tzinfo=_JST),
+            },
+            "grab": None,
+            "ktm": None,
+            # Already-booked onward domestic flight from the arrival airport.
+            # A delay that eats past (scheduled_departure - MIN_CONNECTION_
+            # MINUTES) triggers the live Atlas rebooking agent.
+            "connecting_flight": {
+                "booking_ref": "CXN-NRT1-01",
+                "flight_number": "MM304",
+                "origin": "NRT",
+                "destination": "KIX",
+                "scheduled_departure": datetime(2026, 9, 10, 8, 30, tzinfo=_JST),
+                "passenger_display_name": "H. Tanaka",
+            },
+        },
         "ATLASKL2": {
             "passenger": {
                 "passenger_id": "PAX-3002",
@@ -192,6 +234,30 @@ def reset_store() -> None:
 
     global TRIPS
     TRIPS = _seed_trips()
+
+
+def reset_ground_legs(pnr: str) -> None:
+    """Restore just the grab/ktm ground-leg records for ``pnr`` to their
+    seeded baseline, leaving the flight (and its injected disruption)
+    untouched.
+
+    A traveler-profile change re-plans an already-disrupted trip
+    (:func:`app.services.environment_simulation.replan_trip`) by re-running
+    the full agent cascade against whatever ground-leg state the PREVIOUS
+    plan left behind - but that state carries real mutations, not just
+    times: e.g. a student plan repurposes the Grab booking as a last-mile
+    connection, overwriting its ``pickup_location`` from the airport to the
+    rail station. A later re-plan for a different profile (which expects a
+    door-to-door airport pickup) would silently inherit that station
+    pickup location instead of the airport. Call this before re-running the
+    cascade so every re-plan starts from the same clean ground-leg baseline
+    regardless of which profile ran before it.
+    """
+
+    seed = _seed_trips()
+    if pnr in seed and pnr in TRIPS:
+        TRIPS[pnr]["grab"] = seed[pnr]["grab"]
+        TRIPS[pnr]["ktm"] = seed[pnr]["ktm"]
 
 
 def snapshot() -> dict[str, dict[str, Any]]:

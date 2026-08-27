@@ -1,6 +1,7 @@
 """FastAPI routers for NextLeg."""
 
 from app.routers.approval import router as approval_router
+from app.routers.atlas_live import router as atlas_live_router
 from app.routers.environment import router as environment_router
 from app.routers.events import router as events_router
 from app.routers.hospitality import router as hospitality_router
@@ -12,6 +13,7 @@ from app.routers.simulation import router as simulation_router
 
 __all__ = [
     "approval_router",
+    "atlas_live_router",
     "environment_router",
     "events_router",
     "grab_router",

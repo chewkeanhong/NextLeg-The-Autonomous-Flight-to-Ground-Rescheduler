@@ -76,3 +76,49 @@ async def pending_approvals() -> dict[str, list[int]]:
     """Expose the currently paused negotiations (useful for demos/debug)."""
 
     return {"pending_hotel_booking_ids": approval_gate.pending_ids()}
+
+
+class PendingApprovalResponse(BaseModel):
+    """A genuinely still-open approval request, in the same shape the
+    REQUIRES_HUMAN_APPROVAL stream event carries."""
+
+    type: str = "REQUIRES_HUMAN_APPROVAL"
+    hotel_booking_id: int
+    hotel_name: str
+    penalty_amount: float
+    currency: str
+    limit: float
+
+
+@router.get(
+    "/pending-approval/{trip_id}",
+    response_model=PendingApprovalResponse | None,
+    summary="Check whether trip_id has a genuinely still-open approval request",
+)
+async def pending_approval_for_trip(
+    trip_id: str,
+) -> PendingApprovalResponse | None:
+    """Definitive "is anything actually still paused?" check for a trip.
+
+    A REQUIRES_HUMAN_APPROVAL stream event only reaches a client that is
+    connected at the moment it fires; one that connects afterward sees it
+    only as replayed history (which must NOT reopen the approval modal, in
+    case it was already resolved), or misses it entirely if it was never
+    connected at all - e.g. it was on the Settings page when a profile
+    change triggered the re-plan that produced it. Callers should use this
+    endpoint (typically once, right after opening/reopening the trip
+    stream) to recover a request that is still genuinely open regardless of
+    how it was missed, rather than relying on having seen the live event.
+    """
+
+    found = approval_gate.find_by_trip(trip_id)
+    if found is None:
+        return None
+    hotel_booking_id, entry = found
+    return PendingApprovalResponse(
+        hotel_booking_id=hotel_booking_id,
+        hotel_name=entry.hotel_name,
+        penalty_amount=entry.penalty_amount,
+        currency=entry.currency,
+        limit=entry.limit,
+    )

@@ -40,6 +40,7 @@ from app.models.schemas import (
     NegotiationResult,
     PenaltyBreakdown,
 )
+from app.services import ai_reasoning
 from app.services.approval_gate import ApprovalSuperseded, approval_gate
 from app.services.agent_engine import get_latest_plan
 from app.services.event_bus import event_bus
@@ -210,7 +211,12 @@ class HospitalityAgent:
             escalation_note = None
 
         # ------------------------------------------------------------------
-        # 4) Build the professional hotel message payload.
+        # 4) Build the professional hotel message payload. The deterministic
+        #    template is computed first as the guaranteed fallback; a live
+        #    Qwen (Alibaba Cloud DashScope) call then tries to draft the same
+        #    message in natural prose from the *same* penalty numbers - the
+        #    model only ever rewords a decision the negotiation logic above
+        #    already made, never the fee or outcome itself.
         # ------------------------------------------------------------------
         message_body = self._compose_message(
             guest_name=user.name,
@@ -222,6 +228,32 @@ class HospitalityAgent:
             penalty=penalty,
             outcome=outcome,
         )
+        ai_message = await ai_reasoning.generate_hotel_message(
+            {
+                "guest_name": user.name,
+                "flight_pnr": flight_pnr,
+                "hotel_name": hotel.hotel_name,
+                "original_check_in": original_check_in.isoformat()
+                if (original_check_in := hotel.original_check_in)
+                else None,
+                "new_eta": new_flight_eta.isoformat(),
+                "expected_arrival": expected_arrival.isoformat(),
+                "hours_late": penalty.hours_late,
+                "hourly_rate_myr": penalty.hourly_rate_myr,
+                "total_penalty_myr": penalty.total_penalty_myr,
+                "currency": "MYR",
+                "outcome": outcome.value,
+                "escalated": outcome == NegotiationOutcome.ESCALATED,
+            }
+        )
+        if ai_message:
+            message_body = ai_message
+            await event_bus.publish(
+                flight_pnr, "HospitalityAgent", "EXECUTE",
+                "Hotel message drafted live by Qwen (Alibaba Cloud DashScope) "
+                "from the negotiated penalty figures.",
+                {"type": "AI_DRAFTED", "provider": "dashscope-qwen"},
+            )
 
         hotel_message = HotelMessagePayload(
             to=hotel.contact_email,
@@ -331,7 +363,14 @@ class HospitalityAgent:
             cost, limit, hotel_booking_id,
         )
 
-        gate = approval_gate.request_approval(hotel_booking_id)
+        gate = approval_gate.request_approval(
+            hotel_booking_id,
+            trip_id=trip_id,
+            hotel_name=hotel_name,
+            penalty_amount=cost,
+            currency="MYR",
+            limit=limit,
+        )
         await gate.event.wait()  # Paused until the human approves.
         if gate.superseded:
             # Woken by a newer negotiation, not by a human decision.

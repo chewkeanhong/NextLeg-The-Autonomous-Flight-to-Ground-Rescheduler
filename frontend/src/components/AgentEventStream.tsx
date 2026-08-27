@@ -9,6 +9,8 @@ interface AgentEventStreamProps {
   onClear: () => void;
 }
 
+const AI_LABEL = "✨ AI-drafted";
+
 /** Per-phase color coding for the terminal lines. */
 const PHASE_STYLE: Record<EventPhase, { text: string; label: string }> = {
   MONITOR: { text: "text-amber-300", label: "MONITOR" },
@@ -28,6 +30,11 @@ function phaseStyle(phase: string) {
   );
 }
 
+/** True for a line drafted live by Qwen (Alibaba Cloud DashScope). */
+function isAiDrafted(evt: StreamEvent): boolean {
+  return (evt.data as Record<string, unknown> | undefined)?.type === "AI_DRAFTED";
+}
+
 /** Right column: scrollable, terminal-like agent thought-trace stream. */
 export function AgentEventStream({
   events,
@@ -41,6 +48,8 @@ export function AgentEventStream({
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [events.length]);
+
+  const aiDraftedCount = events.filter(isAiDrafted).length;
 
   return (
     <section className="flex h-full flex-col rounded-2xl border border-slate-800 bg-slate-900/40">
@@ -56,6 +65,14 @@ export function AgentEventStream({
           </h2>
         </div>
         <div className="flex items-center gap-3">
+          {aiDraftedCount > 0 && (
+            <span
+              className="rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-300"
+              title="Messages drafted live by Qwen via Alibaba Cloud DashScope"
+            >
+              {AI_LABEL} × {aiDraftedCount}
+            </span>
+          )}
           <span className="text-xs text-slate-500">{events.length} events</span>
           <button
             onClick={onClear}
@@ -81,6 +98,7 @@ export function AgentEventStream({
         ) : (
           events.map((evt) => {
             const style = phaseStyle(evt.phase);
+            const aiDrafted = isAiDrafted(evt);
             return (
               <div
                 key={evt.localId}
@@ -97,6 +115,9 @@ export function AgentEventStream({
                 <span className="min-w-0 flex-1 text-slate-200">
                   <span className="text-slate-500">{evt.agent}</span>{" "}
                   <span className="text-slate-400">›</span> {evt.message}
+                  {aiDrafted && (
+                    <span className="ml-2 text-violet-400">{AI_LABEL}</span>
+                  )}
                 </span>
               </div>
             );

@@ -19,6 +19,7 @@ import logging
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 
+from app.services.environment_simulation import arm_on_first_connect
 from app.services.event_bus import PHASE_DONE, TripEvent, event_bus
 
 logger = logging.getLogger("nextleg.events")
@@ -42,6 +43,11 @@ async def trip_stream_ws(websocket: WebSocket, trip_id: str) -> None:
     await websocket.accept()
     queue = event_bus.subscribe(trip_id)
     logger.info("WebSocket subscribed to trip=%s", trip_id)
+    # A viewer is now actually watching: start (or confirm already-started)
+    # the countdown to the first forced disruption from THIS moment, not
+    # from whenever the backend process happened to boot. No-op for any
+    # trip but the single active demo one, or once already armed/disrupted.
+    arm_on_first_connect(trip_id)
     finished = False
     try:
         # 1) Replay buffered history so late-joining clients see the full trace.
@@ -77,6 +83,7 @@ async def trip_stream_sse(trip_id: str, request: Request) -> StreamingResponse:
     async def event_generator():
         queue = event_bus.subscribe(trip_id)
         logger.info("SSE subscribed to trip=%s", trip_id)
+        arm_on_first_connect(trip_id)
         finished = False
         try:
             # Replay buffered history first.

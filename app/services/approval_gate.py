@@ -31,10 +31,24 @@ class ApprovalSuperseded(Exception):
 
 @dataclass
 class ApprovalEntry:
-    """One paused execution awaiting a human decision."""
+    """One paused execution awaiting a human decision.
+
+    Carries the same context published in the REQUIRES_HUMAN_APPROVAL
+    stream event (trip/hotel/amount/limit) so a client that reconnects
+    after that event has already scrolled into history - or was never
+    connected when it fired at all, e.g. it was on the Settings page - can
+    still discover and render a genuinely still-open request via
+    :meth:`ApprovalGate.get`, rather than only ever learning about one from
+    a live event.
+    """
 
     event: asyncio.Event = field(default_factory=asyncio.Event)
     superseded: bool = False
+    trip_id: str = ""
+    hotel_name: str = ""
+    penalty_amount: float = 0.0
+    currency: str = "MYR"
+    limit: float = 0.0
 
 
 class ApprovalGate:
@@ -43,21 +57,56 @@ class ApprovalGate:
     def __init__(self) -> None:
         self._pending: dict[int, ApprovalEntry] = {}
 
-    def request_approval(self, hotel_booking_id: int) -> ApprovalEntry:
+    def request_approval(
+        self,
+        hotel_booking_id: int,
+        *,
+        trip_id: str = "",
+        hotel_name: str = "",
+        penalty_amount: float = 0.0,
+        currency: str = "MYR",
+        limit: float = 0.0,
+    ) -> ApprovalEntry:
         """Register the pending approval for a hotel booking.
 
         Returns the :class:`ApprovalEntry` the caller must ``await``. Any
         older paused execution for the same booking is superseded first.
+        The display fields are optional (default to empty/zero) so existing
+        callers that only need the event to await still work unchanged.
         """
 
         self.supersede(hotel_booking_id)
-        entry = ApprovalEntry()
+        entry = ApprovalEntry(
+            trip_id=trip_id,
+            hotel_name=hotel_name,
+            penalty_amount=penalty_amount,
+            currency=currency,
+            limit=limit,
+        )
         self._pending[hotel_booking_id] = entry
         logger.info(
             "Approval gate: execution paused for hotel_booking=%d",
             hotel_booking_id,
         )
         return entry
+
+    def get(self, hotel_booking_id: int) -> ApprovalEntry | None:
+        """The pending entry for this booking, if one is still open."""
+
+        return self._pending.get(hotel_booking_id)
+
+    def find_by_trip(self, trip_id: str) -> tuple[int, ApprovalEntry] | None:
+        """The pending ``(hotel_booking_id, entry)`` for ``trip_id``, if any.
+
+        Used to answer "is there a request I should be showing right now?"
+        for a client that just connected/reconnected, independent of
+        whether it happened to see the live event that created it.
+        """
+
+        for hotel_booking_id, entry in self._pending.items():
+            if entry.trip_id == trip_id:
+                return hotel_booking_id, entry
+        return None
 
     def supersede(self, hotel_booking_id: int) -> bool:
         """Wake and drop any paused execution for this booking.

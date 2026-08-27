@@ -1,3 +1,4 @@
+import type { IncomingMessage } from "node:http";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -16,6 +17,18 @@ export default defineConfig({
         changeOrigin: true,
         // Enable WebSocket proxying for /api/ws/trip-stream/{trip_id}.
         ws: true,
+        // http-proxy (which this uses under the hood) emits an unhandled
+        // 'error' event whenever a proxied connection aborts mid-stream -
+        // e.g. a WebSocket client disconnecting while the backend is
+        // restarting. With no listener, that crashes the entire Vite dev
+        // server process (useAgentStream reconnects constantly by design,
+        // so this WILL happen during normal use, not just as an edge
+        // case). Log and swallow it instead of taking the dev server down.
+        configure: (proxy) => {
+          proxy.on("error", (err: Error, _req: IncomingMessage) => {
+            console.warn("[vite proxy] swallowed error:", err.message);
+          });
+        },
       },
     },
   },

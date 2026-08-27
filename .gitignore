@@ -14,7 +14,10 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+# Anchored to the repo root: an unanchored "lib/" would also match (and
+# silently swallow from git tracking) frontend/src/lib/ - a real, entire
+# directory of frontend source this project needs.
+/lib/
 lib64/
 parts/
 sdist/

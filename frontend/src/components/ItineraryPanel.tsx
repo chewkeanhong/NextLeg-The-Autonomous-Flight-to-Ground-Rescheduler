@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { Itinerary, TransitSegment } from "../types";
 import type { ItinerarySnapshot } from "../lib/deriveItinerary";
-import { applyOffset, toClock } from "../lib/time";
+import { toClock } from "../lib/time";
 import { TRAVELER_TYPE_META, useUser } from "../context/UserContext";
 import { StatusBadge, TripStatusBadge } from "./StatusBadge";
 
@@ -264,16 +264,20 @@ export function ItineraryPanel({
   const hotelNotified = hotel.receptionistNotified;
   const hotelRescheduled =
     hotelNotified || hotel.awaitingApproval || hotel.penaltyMyr != null;
-  // Project the original ground-transfer plan onto the new ETA so the
-  // displayed hotel arrival stays logical (new ETA + planned transfer).
+  // The hotel arrival MUST be read from the actual final ground leg's
+  // arrival_time (plan.hotel_eta on the backend), never re-derived by
+  // shifting the original check-in by the flight delay - that shortcut
+  // ignores how long the ground journey itself takes and can land BEFORE
+  // the very ride that's supposed to drop the traveler off (e.g. a
+  // last-mile Grab arriving 06:35 PM while the naive formula claims a
+  // 06:06 PM check-in). ground_legs is ordered by the backend so its last
+  // entry's arrival_time is always that authoritative projection.
+  const finalLegArrival =
+    base.ground_legs.length > 0
+      ? base.ground_legs[base.ground_legs.length - 1].arrival_time
+      : null;
   const hotelTime = hotelRescheduled
-    ? toClock(
-        applyOffset(
-          snapshot.disruption?.newEta ?? "",
-          base.hotel?.original_check_in ?? "",
-          flight.scheduled_arrival
-        )
-      )
+    ? toClock(finalLegArrival)
     : toClock(base.hotel?.original_check_in ?? "");
 
   // After acknowledgement, transit segments whose status is bypassed
@@ -357,6 +361,83 @@ export function ItineraryPanel({
           </div>
         </div>
       </div>
+
+      {/* Connecting flight: FlightRebookingAgent's live, real Atlas Sandbox
+          repair. Distinct styling (sky border) marks it as a genuine
+          external-API call, not a ground-transit mock. */}
+      {snapshot.flightRebooking.triggered && (
+        <div className="mt-4 rounded-xl border border-sky-500/30 bg-sky-500/5 p-4">
+          <div className="mb-2 flex items-center justify-between">
+            <p className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+              🔗 Connecting flight · live Atlas
+            </p>
+            {snapshot.flightRebooking.outcome === "BOOKED" ? (
+              <Pill tone="emerald">REBOOKED</Pill>
+            ) : snapshot.flightRebooking.outcome === "FAILED" ||
+              snapshot.flightRebooking.outcome === "UNAVAILABLE" ? (
+              <Pill tone="rose">
+                {snapshot.flightRebooking.outcome === "UNAVAILABLE"
+                  ? "UNAVAILABLE"
+                  : "FAILED"}
+              </Pill>
+            ) : (
+              <Pill tone="amber">SEARCHING…</Pill>
+            )}
+          </div>
+
+          {snapshot.flightRebooking.outcome === "BOOKED" ? (
+            <div className="space-y-1.5 text-xs">
+              <p className="text-slate-300">
+                Missed{" "}
+                <span className="font-mono text-slate-400">
+                  {snapshot.flightRebooking.connectingFlightNumber}
+                </span>
+                {" "}— autonomously rebooked onto{" "}
+                <span className="font-mono font-semibold text-slate-100">
+                  {snapshot.flightRebooking.newFlightNumber}
+                </span>
+                , departing {toClock(snapshot.flightRebooking.newDeparture)}
+                {snapshot.flightRebooking.newArrival && (
+                  <> → arriving {toClock(snapshot.flightRebooking.newArrival)}</>
+                )}
+                {snapshot.flightRebooking.price != null && (
+                  <>
+                    {" "}({snapshot.flightRebooking.currency}{" "}
+                    {snapshot.flightRebooking.price.toFixed(2)})
+                  </>
+                )}
+                .
+              </p>
+              <p className="font-mono text-[11px] text-slate-500">
+                Order {snapshot.flightRebooking.orderNo} · PNR{" "}
+                {snapshot.flightRebooking.airlinePnr} · Ticket{" "}
+                {snapshot.flightRebooking.ticketNumber}
+              </p>
+            </div>
+          ) : snapshot.flightRebooking.outcome === "FAILED" ||
+            snapshot.flightRebooking.outcome === "UNAVAILABLE" ? (
+            <p className="text-xs text-slate-300">
+              Missed{" "}
+              <span className="font-mono text-slate-400">
+                {snapshot.flightRebooking.connectingFlightNumber}
+              </span>
+              {" "}and could not autonomously rebook it
+              {snapshot.flightRebooking.reason
+                ? `: ${snapshot.flightRebooking.reason}`
+                : "."}
+            </p>
+          ) : (
+            <p className="text-xs text-slate-300">
+              Connection to{" "}
+              <span className="font-mono text-slate-400">
+                {snapshot.flightRebooking.connectingFlightNumber}
+              </span>{" "}
+              (departs {toClock(snapshot.flightRebooking.connectingDeparture)})
+              {" "}is at risk — searching Atlas live for a replacement…
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Ground + hotel timeline */}
       <div className="mt-5 space-y-4">

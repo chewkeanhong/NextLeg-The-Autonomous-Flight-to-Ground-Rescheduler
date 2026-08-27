@@ -30,7 +30,9 @@ from sqlalchemy import select
 from app.config import settings
 from app.database import async_session_factory
 from app.models.agent_state import (
+    ConnectingFlightState,
     FlightLegState,
+    FlightRebookingResult,
     GrabBookingState,
     KTMBookingState,
     PassengerProfile,
@@ -38,7 +40,7 @@ from app.models.agent_state import (
 )
 from app.models.db_models import FlightBooking, HotelBooking, User
 from app.models.flight import FlightStatus
-from app.services import mock_store
+from app.services import ai_reasoning, atlas_cli, mock_store, routing
 from app.services.atlas_service import FlightNotFoundError, atlas_service
 from app.services.event_bus import PHASE_DONE, event_bus
 
@@ -122,6 +124,9 @@ def _normalize_traveler_type(raw: str | None) -> str:
 # --- Geographic corridor rules (context-aware night fallbacks) -------------
 # Malaysia Time (UTC+8): all service-window comparisons happen in local time.
 _MYT = timezone(timedelta(hours=8), name="MYT")
+# Japan Standard Time (UTC+9): used by FlightRebookingAgent, whose live Atlas
+# Sandbox route (NRT <-> KIX) is Japan-domestic.
+_JST = timezone(timedelta(hours=9), name="JST")
 # Demo business rule: on the KLIA -> Seremban corridor the KTM Komuter service
 # ceases operations for the night once the flight's new ETA passes this cutoff,
 # and only resumes at _RAIL_SERVICE_RESUME the next morning. The closed window
@@ -326,6 +331,18 @@ def get_latest_plan(trip_id: str) -> TransitPlan | None:
     return _LATEST_PLANS.get(trip_id)
 
 
+def clear_latest_plan(trip_id: str) -> None:
+    """Forget the cached :class:`TransitPlan` for ``trip_id`` (demo reset).
+
+    Without this, resetting a trip's flight/DB state but leaving a stale
+    plan cached would make the itinerary endpoint keep reporting the
+    previous run's assigned legs (e.g. last-mile segments) until a new
+    disruption recomputes one.
+    """
+
+    _LATEST_PLANS.pop(trip_id, None)
+
+
 # ---------------------------------------------------------------------------
 # State construction
 # ---------------------------------------------------------------------------
@@ -378,12 +395,27 @@ async def build_trip_state(pnr: str) -> PassengerTripState:
             destination=ktm["destination"],
         )
 
+    connecting_state: ConnectingFlightState | None = None
+    if trip.get("connecting_flight"):
+        cxn = trip["connecting_flight"]
+        connecting_state = ConnectingFlightState(
+            booking_ref=cxn["booking_ref"],
+            flight_number=cxn["flight_number"],
+            origin=cxn["origin"],
+            destination=cxn["destination"],
+            scheduled_departure=cxn["scheduled_departure"],
+            passenger_display_name=cxn.get(
+                "passenger_display_name", passenger.name
+            ),
+        )
+
     return PassengerTripState(
         trip_id=pnr,
         passenger=passenger,
         flight=flight,
         grab=grab_state,
         ktm=ktm_state,
+        connecting_flight=connecting_state,
     )
 
 
@@ -714,6 +746,8 @@ class TransitCalculatorAgent:
                 traveler_type=traveler_type,
                 grab_tier=grab_service_tier,
                 ktm_earliest=ktm_earliest,
+                grab_start=grab_start,
+                baggage_min=baggage_min,
             )
 
         # Students are never routed onto a door-to-door airport Grab: their
@@ -827,22 +861,29 @@ class TransitCalculatorAgent:
         hotel_eta: datetime | None = None
         if last_mile is not None and state.ktm is not None:
             # Rail assigned: the final ground item is the last-mile Grab;
-            # its arrival is the pickup time plus the station->hotel ride.
+            # its arrival is the pickup time plus the real (OSRM) driving
+            # time from the rail station to the hotel, falling back to the
+            # calibrated per-route constant when live routing is
+            # unavailable for this station/hotel pair.
             route = (state.ktm.origin, state.ktm.destination)
+            last_mile_min = await self._road_minutes(
+                state, last_mile.origin, last_mile.destination,
+                _RAIL_LASTMILE_MIN_BY_ROUTE.get(route, _RAIL_LASTMILE_MIN_DEFAULT),
+            )
             hotel_eta = last_mile.pickup_time + timedelta(
-                minutes=_RAIL_LASTMILE_MIN_BY_ROUTE.get(
-                    route, _RAIL_LASTMILE_MIN_DEFAULT
-                )
-                + _HOTEL_LOBBY_BUFFER_MIN
+                minutes=last_mile_min + _HOTEL_LOBBY_BUFFER_MIN
             )
         elif hotel is not None:
             # Door-to-door Grab: the final ground item is the airport->hotel
-            # ride itself (the originally planned ground chain minus the
-            # immigration + baggage buffers already baked into the pickup).
+            # ride itself. Prefer the real (OSRM) driving time from the
+            # arrival airport to the hotel; when unavailable, fall back to
+            # inferring it from the originally planned ground chain (the
+            # promised check-in time minus the immigration + baggage
+            # buffers already baked into the pickup).
             planned_ground = (
                 hotel.original_check_in - state.flight.scheduled_arrival
             )
-            drive_min = max(
+            fallback_drive_min = max(
                 int(
                     (
                         planned_ground
@@ -853,6 +894,10 @@ class TransitCalculatorAgent:
                     // 60
                 ),
                 15,
+            )
+            drive_min = await self._road_minutes(
+                state, state.flight.destination, hotel.hotel_name,
+                fallback_drive_min,
             )
             hotel_eta = grab_start + timedelta(
                 minutes=drive_min + _HOTEL_LOBBY_BUFFER_MIN
@@ -973,6 +1018,39 @@ class TransitCalculatorAgent:
         _LATEST_PLANS[state.trip_id] = plan
         return plan
 
+    async def _road_minutes(
+        self,
+        state: PassengerTripState,
+        origin: str,
+        destination: str,
+        fallback_min: int,
+    ) -> int:
+        """Real driving duration (OSRM) for a road leg, or the calibrated
+        fallback constant.
+
+        Only ever used for Grab (road) legs - never the KTM rail legs,
+        whose travel time is fixed by a train schedule, not road distance.
+        Publishes a trace line when live routing actually succeeds so the
+        event stream shows which numbers are real vs. estimated; a lookup
+        miss or network failure degrades silently to ``fallback_min`` with
+        no event (indistinguishable from routing being disabled).
+        """
+
+        estimate = await routing.estimate_drive(origin, destination)
+        if estimate is None:
+            return fallback_min
+        await event_bus.publish(
+            state.trip_id, self.name, "CALCULATE",
+            f"Live road routing (OSRM): {origin} -> {destination} is "
+            f"{estimate.distance_km:.1f} km, ~{estimate.duration_minutes} "
+            "min by car - using the real driving time instead of the "
+            "fixed estimate.",
+            {"provider": "OSRM", "origin": origin, "destination": destination,
+             "distance_km": estimate.distance_km,
+             "duration_min": estimate.duration_minutes},
+        )
+        return estimate.duration_minutes
+
     async def _optimize_mode(
         self,
         state: PassengerTripState,
@@ -981,13 +1059,19 @@ class TransitCalculatorAgent:
         traveler_type: str,
         grab_tier: str,
         ktm_earliest: datetime,
+        grab_start: datetime,
+        baggage_min: int,
     ) -> tuple[str, bool]:
         """Compare the Grab and KTM options and pick the best onward mode.
 
         The optimizer minimizes the traveler's total disruption cost:
         estimated fare + the hotel late-arrival penalty each option would
         cause (families additionally price the extra rail transfers). Only
-        the winning leg is handed to the execution orchestrator.
+        the winning leg is handed to the execution orchestrator. Both
+        options' hotel-arrival estimates use the SAME real-routing-aware
+        formula (:meth:`_road_minutes` + the lobby buffer) that the actual
+        booking flow uses afterward, so this comparison is never made on
+        different math than what the traveler actually experiences.
 
         Returns:
             ``(selected_mode, True)`` with ``selected_mode`` one of
@@ -995,23 +1079,44 @@ class TransitCalculatorAgent:
         """
 
         assert state.grab is not None and state.ktm is not None
-        arrival = state.flight.estimated_arrival
 
-        # Grab: door-to-door along the originally planned ground chain, so
-        # its hotel arrival is the new ETA + the planned airport->hotel time.
+        # Grab: door-to-door from the arrival airport to the hotel - real
+        # (OSRM) driving time when available, else the same planned-ground
+        # inference the main door-to-door branch falls back to.
         planned_ground = hotel.original_check_in - state.flight.scheduled_arrival
-        grab_hotel_arrival = arrival + planned_ground
+        fallback_drive_min = max(
+            int(
+                (
+                    planned_ground - timedelta(minutes=_IMMIGRATION_BUFFER_MIN + baggage_min)
+                ).total_seconds()
+                // 60
+            ),
+            15,
+        )
+        drive_min = await self._road_minutes(
+            state, state.flight.destination, hotel.hotel_name, fallback_drive_min,
+        )
+        grab_hotel_arrival = grab_start + timedelta(
+            minutes=drive_min + _HOTEL_LOBBY_BUFFER_MIN
+        )
         grab_fare = _GRAB_FARE_BY_TIER.get(
             grab_tier, _GRAB_FARE_BY_TIER["STANDARD"]
         )
 
         # KTM: earliest feasible departure (the rail provider rounds up to
-        # the next hourly slot), then ride + last-mile transfer to the hotel.
+        # the next hourly slot), then the train ride (schedule-fixed, not
+        # road distance - see app.services.routing) plus the real (OSRM)
+        # last-mile driving time from the rail station to the hotel.
         route = (state.ktm.origin, state.ktm.destination)
         rail_departure = _next_hourly_slot(ktm_earliest)
-        rail_hotel_arrival = rail_departure + timedelta(
-            minutes=_RAIL_RIDE_MIN_BY_ROUTE.get(route, _RAIL_RIDE_MIN_DEFAULT)
-            + _RAIL_LASTMILE_MIN_BY_ROUTE.get(route, _RAIL_LASTMILE_MIN_DEFAULT)
+        rail_ride_min = _RAIL_RIDE_MIN_BY_ROUTE.get(route, _RAIL_RIDE_MIN_DEFAULT)
+        rail_arrival_at_station = rail_departure + timedelta(minutes=rail_ride_min)
+        last_mile_min = await self._road_minutes(
+            state, state.ktm.destination, hotel.hotel_name,
+            _RAIL_LASTMILE_MIN_BY_ROUTE.get(route, _RAIL_LASTMILE_MIN_DEFAULT),
+        )
+        rail_hotel_arrival = rail_arrival_at_station + timedelta(
+            minutes=last_mile_min + _HOTEL_LOBBY_BUFFER_MIN
         )
         rail_fare = _RAIL_FARE_MYR * _RAIL_FARE_FACTOR_BY_PROFILE.get(
             traveler_type, 1.0
@@ -1563,6 +1668,301 @@ class ExecutionOrchestratorAgent:
 
 
 # ---------------------------------------------------------------------------
+# Agent D: Flight rebooking (real, live Atlas API - not a mock)
+# ---------------------------------------------------------------------------
+
+
+def _parse_atlas_ts(value: str, tzinfo: timezone) -> datetime:
+    """Parse Atlas's ``YYYYMMDDHHmm`` segment timestamp into an aware datetime."""
+
+    return datetime.strptime(value, "%Y%m%d%H%M").replace(tzinfo=tzinfo)
+
+
+def _fmt_jst(dt: datetime) -> str:
+    """Short HH:MM JST label - FlightRebookingAgent's route is Japan-domestic.
+
+    Deliberately separate from the module's ``_fmt_local`` (hardcoded to
+    Malaysia Time for the KLIA ground-transit corridor rules) so this
+    agent's traces are never mislabeled with the wrong timezone.
+    """
+
+    return dt.astimezone(_JST).strftime("%H:%M JST")
+
+
+class FlightRebookingAgent:
+    """Autonomously rebooks a missed onward flight connection.
+
+    Every other agent in this module reasons over the in-memory sandbox
+    (:mod:`app.services.mock_store`). This one is different: when a trip
+    carries a :class:`ConnectingFlightState` and the disrupted arrival
+    leaves less than ``settings.MIN_CONNECTION_MINUTES`` before it departs,
+    this agent drives the real, authorized ``atlas-flight`` CLI end-to-end
+    - search, verify, order, pay - against Atlas's Sandbox environment
+    (:mod:`app.services.atlas_cli`), and books an actual replacement flight.
+
+    ``settings.ATLAS_AUTONOMOUS_BOOKING_ENVIRONMENT`` is hard-pinned to
+    ``"sandbox"``: this agent runs unattended, so it must never be able to
+    place a real, paid order.
+    """
+
+    name = "FlightRebookingAgent"
+
+    async def maybe_rebook(
+        self, state: PassengerTripState
+    ) -> FlightRebookingResult | None:
+        """Evaluate the connection and rebook through Atlas if it's missed.
+
+        Returns ``None`` when the trip has no connecting flight to protect
+        (the common case - most trips are ground-only). Otherwise always
+        returns a :class:`FlightRebookingResult`, storing it on ``state``.
+        """
+
+        connecting = state.connecting_flight
+        if connecting is None:
+            return None
+
+        arrival = state.flight.estimated_arrival
+        cutoff = connecting.scheduled_departure - timedelta(
+            minutes=settings.MIN_CONNECTION_MINUTES
+        )
+
+        if arrival <= cutoff:
+            result = FlightRebookingResult(
+                triggered=False,
+                outcome="NOT_TRIGGERED",
+                reasoning=(
+                    f"New arrival {_fmt_jst(arrival)} still leaves "
+                    f">= {settings.MIN_CONNECTION_MINUTES}m before connecting "
+                    f"flight {connecting.flight_number} at "
+                    f"{_fmt_jst(connecting.scheduled_departure)}; connection safe."
+                ),
+            )
+            state.flight_rebooking = result
+            return result
+
+        await event_bus.publish(
+            state.trip_id, self.name, "MONITOR",
+            f"Connection at risk: new arrival {_fmt_jst(arrival)} leaves less "
+            f"than {settings.MIN_CONNECTION_MINUTES}m before connecting flight "
+            f"{connecting.flight_number} ({connecting.origin} -> "
+            f"{connecting.destination}) departing "
+            f"{_fmt_jst(connecting.scheduled_departure)}. Connection will be "
+            "missed - searching Atlas for a replacement.",
+            {"connecting_flight": connecting.flight_number,
+             "scheduled_departure": connecting.scheduled_departure.isoformat(),
+             "new_arrival": arrival.isoformat()},
+        )
+        state.log_action(
+            self.name, "MISSED_CONNECTION_DETECTED",
+            reasoning=(
+                f"Arrival {_fmt_jst(arrival)} is after the "
+                f"{settings.MIN_CONNECTION_MINUTES}m cutoff for "
+                f"{connecting.flight_number} at "
+                f"{_fmt_jst(connecting.scheduled_departure)}."
+            ),
+            data={"scheduled_departure": connecting.scheduled_departure.isoformat()},
+        )
+
+        if not settings.ATLAS_LIVE_BOOKING_ENABLED:
+            return await self._unavailable(
+                state, connecting,
+                "Live Atlas rebooking is disabled "
+                "(NEXTLEG_ATLAS_LIVE_BOOKING_ENABLED=false).",
+            )
+
+        try:
+            return await self._rebook_via_atlas(state, connecting, arrival)
+        except atlas_cli.AtlasCliUnavailable as exc:
+            return await self._unavailable(
+                state, connecting, f"Atlas CLI unavailable: {exc}"
+            )
+        except (atlas_cli.AtlasCliError, KeyError, ValueError, IndexError) as exc:
+            await event_bus.publish(
+                state.trip_id, self.name, "ALERT",
+                f"Live Atlas rebooking failed for connecting flight "
+                f"{connecting.flight_number}: {exc}. Alerting passenger to "
+                "self-manage the onward connection.",
+                {"provider": "ATLAS", "error": str(exc)},
+            )
+            result = FlightRebookingResult(
+                triggered=True, outcome="FAILED", reasoning=str(exc)
+            )
+            state.log_action(
+                self.name, "REBOOK_FLIGHT_FAILED",
+                reasoning=str(exc), data={},
+            )
+            state.flight_rebooking = result
+            return result
+
+    async def _unavailable(
+        self,
+        state: PassengerTripState,
+        connecting: ConnectingFlightState,
+        reason: str,
+    ) -> FlightRebookingResult:
+        """Degrade cleanly when live Atlas access is unavailable right now."""
+
+        await event_bus.publish(
+            state.trip_id, self.name, "ALERT",
+            f"Cannot autonomously rebook connecting flight "
+            f"{connecting.flight_number}: {reason} Alerting passenger to "
+            "self-manage the onward connection.",
+            {"provider": "ATLAS", "reason": reason},
+        )
+        result = FlightRebookingResult(
+            triggered=True, outcome="UNAVAILABLE", reasoning=reason
+        )
+        state.log_action(
+            self.name, "REBOOK_FLIGHT_UNAVAILABLE", reasoning=reason, data={},
+        )
+        state.flight_rebooking = result
+        return result
+
+    async def _rebook_via_atlas(
+        self,
+        state: PassengerTripState,
+        connecting: ConnectingFlightState,
+        arrival: datetime,
+    ) -> FlightRebookingResult:
+        """The live sequence: sandbox pin -> search -> verify -> order -> pay."""
+
+        await atlas_cli.use_sandbox()
+        auth = await atlas_cli.auth_status()
+        if not auth.get("data", {}).get("ticketing_available"):
+            raise atlas_cli.AtlasCliError(
+                auth.get("code", "TICKETING_UNAVAILABLE"),
+                "Atlas ticketing is not available on this account right now.",
+                auth,
+            )
+
+        depart_date = arrival.astimezone(_JST).date().isoformat()
+        search_resp = await atlas_cli.search(
+            origin=connecting.origin,
+            destination=connecting.destination,
+            depart=depart_date,
+            adults=1,
+        )
+        offers = search_resp.get("data", {}).get("offers", [])
+        earliest_ok = arrival + timedelta(minutes=settings.MIN_CONNECTION_MINUTES)
+
+        def _departure(offer: dict) -> datetime:
+            return _parse_atlas_ts(offer["segments"][0]["departure_time"], _JST)
+
+        candidates = sorted(
+            (
+                o for o in offers
+                if o.get("bookable") and _departure(o) >= earliest_ok
+            ),
+            key=_departure,
+        )
+        if not candidates:
+            raise ValueError(
+                f"No bookable {connecting.origin}->{connecting.destination} "
+                f"offers on {depart_date} depart after {_fmt_jst(earliest_ok)}."
+            )
+        chosen = candidates[0]
+        seg_out = chosen["segments"][0]
+        seg_in = chosen["segments"][-1]
+        new_departure = _parse_atlas_ts(seg_out["departure_time"], _JST)
+        new_arrival = _parse_atlas_ts(seg_in["arrival_time"], _JST)
+
+        await event_bus.publish(
+            state.trip_id, self.name, "CALCULATE",
+            f"Live Atlas search found {len(offers)} {connecting.origin}->"
+            f"{connecting.destination} offer(s) on {depart_date}; earliest "
+            f"bookable replacement is {seg_out['flight_number']} departing "
+            f"{_fmt_jst(new_departure)} ({chosen['currency']} "
+            f"{chosen['total_price']:.2f}).",
+            {"provider": "ATLAS", "offer_id": chosen["offer_id"],
+             "flight_number": seg_out["flight_number"],
+             "departure": new_departure.isoformat(),
+             "price": chosen["total_price"], "currency": chosen["currency"]},
+        )
+
+        verify_resp = await atlas_cli.verify_offer(chosen["offer_id"])
+        vdata = verify_resp["data"]
+        booking_id = vdata["booking_id"]
+        if vdata.get("price_change") == "increased":
+            await atlas_cli.confirm_price(booking_id)
+            await event_bus.publish(
+                state.trip_id, self.name, "CALCULATE",
+                f"Verified price increased to {vdata['currency']} "
+                f"{vdata['current_price']:.2f}; autonomously confirmed to "
+                "secure the passenger's only remaining connection.",
+                {"provider": "ATLAS", "current_price": vdata["current_price"]},
+            )
+
+        traveler = vdata["travelers"][0]
+        passengers_payload = atlas_cli.sandbox_test_passenger(
+            traveler_id=traveler["traveler_id"],
+            passenger_type=traveler["passenger_type"],
+            display_name=connecting.passenger_display_name,
+        )
+        # order create's normal, expected outcome in this flow is the
+        # "action_required"/PAYMENT_CONFIRMATION_REQUIRED envelope, which
+        # atlas_cli._run() raises as an AtlasCliError like any other
+        # non-"success" status - unpack that one expected code here and
+        # let every other code (e.g. DUPLICATE_BOOKING_SUSPECTED,
+        # PASSENGER_INFO_REQUIRED) propagate as a genuine failure.
+        try:
+            order_resp = await atlas_cli.create_order(booking_id, passengers_payload)
+            odata = order_resp["data"]  # pragma: no cover - "success" without confirmation is unexpected
+        except atlas_cli.AtlasCliError as exc:
+            if exc.code != "PAYMENT_CONFIRMATION_REQUIRED":
+                raise
+            odata = exc.envelope.get("data", {})
+        if not odata.get("payment_confirmation_id"):
+            raise ValueError(
+                f"order create returned no payment_confirmation_id: {odata}"
+            )
+
+        pay_resp = await atlas_cli.pay_order(odata["payment_confirmation_id"])
+        pdata = pay_resp["data"]
+
+        result = FlightRebookingResult(
+            triggered=True,
+            outcome="BOOKED",
+            reasoning=(
+                f"Missed connection {connecting.flight_number}; live Atlas "
+                f"Sandbox booking {odata['order_no']} confirmed onto "
+                f"{seg_out['flight_number']} departing "
+                f"{_fmt_jst(new_departure)}, arriving "
+                f"{_fmt_jst(new_arrival)}."
+            ),
+            new_flight_number=seg_out["flight_number"],
+            new_departure=new_departure,
+            new_arrival=new_arrival,
+            price=chosen["total_price"],
+            currency=chosen["currency"],
+            atlas_order_no=odata["order_no"],
+            atlas_airline_pnr=(pdata.get("airline_pnrs") or [None])[0],
+            atlas_ticket_number=(pdata.get("ticket_numbers") or [None])[0],
+        )
+        await event_bus.publish(
+            state.trip_id, self.name, "EXECUTE",
+            f"Live Atlas booking CONFIRMED: order {odata['order_no']}, ticket "
+            f"{result.atlas_ticket_number}, onto {seg_out['flight_number']} "
+            f"({connecting.origin} -> {connecting.destination}) departing "
+            f"{_fmt_jst(new_departure)}. This is a real Atlas Sandbox "
+            "order, not a simulated one.",
+            {"provider": "ATLAS", "order_no": odata["order_no"],
+             "airline_pnr": result.atlas_airline_pnr,
+             "ticket_number": result.atlas_ticket_number,
+             "flight_number": seg_out["flight_number"],
+             "departure": new_departure.isoformat(),
+             "arrival": new_arrival.isoformat()},
+        )
+        state.log_action(
+            self.name, "REBOOK_FLIGHT_VIA_ATLAS",
+            reasoning=result.reasoning,
+            data={"order_no": odata["order_no"], "raw_order": odata,
+                  "raw_payment": pdata},
+        )
+        state.flight_rebooking = result
+        return result
+
+
+# ---------------------------------------------------------------------------
 # Event loop
 # ---------------------------------------------------------------------------
 
@@ -1669,6 +2069,7 @@ async def run_trip_agent_loop(
     monitor = DisruptionMonitorAgent()
     calculator = TransitCalculatorAgent()
     executor = ExecutionOrchestratorAgent()
+    flight_rebooker = FlightRebookingAgent()
 
     breached = await monitor.detect(state)
     if not breached:
@@ -1683,6 +2084,11 @@ async def run_trip_agent_loop(
                                     {"final_status": state.final_status})
         return state
 
+    # Flight-to-flight recovery runs first (a missed onward flight is the
+    # most time-critical repair) via the real, live Atlas API. It is a no-op
+    # (returns None) for the common case of a trip with no connecting flight.
+    rebooking = await flight_rebooker.maybe_rebook(state)
+
     plan = await calculator.calculate(
         state, user=user, traveler_type=traveler_type, hotel=hotel
     )
@@ -1690,12 +2096,36 @@ async def run_trip_agent_loop(
         state, plan, force_ktm_soldout=force_ktm_soldout
     )
 
-    state.final_status = _derive_final_status(results)
+    ground_status = _derive_final_status(results)
+    # Fold the flight-rebooking outcome into the trip's overall status: a
+    # missed connection that was live-rebooked still counts as HEALED even
+    # when there were no ground legs to repair (results == []); a missed
+    # connection Atlas could not cover downgrades an otherwise-healed trip.
+    if rebooking is not None and rebooking.triggered:
+        if rebooking.outcome == "BOOKED":
+            state.final_status = (
+                "HEALED" if ground_status in {"HEALED", "NO_ACTION"} else ground_status
+            )
+        else:
+            state.final_status = "PARTIAL" if ground_status == "HEALED" else ground_status
+            if ground_status == "NO_ACTION":
+                state.final_status = "PARTIAL"
+    else:
+        state.final_status = ground_status
+
     state.log_action(
         "AgentEngine", "FINALIZE",
         reasoning=f"Repair complete with status {state.final_status}.",
-        data={"results": results},
+        data={"results": results,
+              "flight_rebooking": rebooking.outcome if rebooking else None},
     )
+
+    # Live-Qwen final passenger summary (falls back to a deterministic one
+    # if DashScope is not configured or the call fails).
+    state.passenger_notification = await _compose_passenger_notification(
+        state, results, rebooking
+    )
+
     if publish_done:
         await event_bus.publish(
             trip_id, "AgentEngine", PHASE_DONE,
@@ -1703,3 +2133,56 @@ async def run_trip_agent_loop(
             {"final_status": state.final_status, "results": results},
         )
     return state
+
+
+async def _compose_passenger_notification(
+    state: PassengerTripState,
+    ground_results: list[dict[str, object]],
+    rebooking: FlightRebookingResult | None,
+) -> str:
+    """Final passenger-facing summary: live Qwen call, deterministic fallback."""
+
+    context = {
+        "passenger_name": state.passenger.name,
+        "flight_number": state.flight.flight_number,
+        "delay_minutes": state.flight.delay_minutes,
+        "new_arrival": state.flight.estimated_arrival.isoformat(),
+        "ground_results": ground_results,
+        "flight_rebooking": (
+            rebooking.model_dump(mode="json") if rebooking is not None else None
+        ),
+        "final_status": state.final_status,
+    }
+    ai_text = await ai_reasoning.generate_passenger_notification(context)
+    if ai_text:
+        await event_bus.publish(
+            state.trip_id, "AgentEngine", "INFO",
+            "Passenger summary drafted live by Qwen (Alibaba Cloud DashScope).",
+            {"type": "AI_DRAFTED", "provider": "dashscope-qwen"},
+        )
+        return ai_text
+
+    # Deterministic fallback template.
+    parts = [
+        f"Hi {state.passenger.name}, flight {state.flight.flight_number} is "
+        f"running {state.flight.delay_minutes} minutes late "
+        f"(new arrival {_fmt(state.flight.estimated_arrival)})."
+    ]
+    if rebooking is not None and rebooking.triggered:
+        if rebooking.outcome == "BOOKED":
+            parts.append(
+                f"This broke your connection, so we already rebooked you onto "
+                f"{rebooking.new_flight_number} departing "
+                f"{_fmt(rebooking.new_departure)} (Atlas order "
+                f"{rebooking.atlas_order_no})."
+            )
+        else:
+            parts.append(
+                "This broke your onward connection and we could not "
+                "automatically rebook it - please contact support."
+            )
+    ok_legs = [r for r in ground_results if r.get("outcome") in {"OK", "FALLBACK"}]
+    if ok_legs:
+        providers = ", ".join(sorted({str(r["provider"]) for r in ok_legs}))
+        parts.append(f"Your ground transit ({providers}) has been rescheduled.")
+    return " ".join(parts)
