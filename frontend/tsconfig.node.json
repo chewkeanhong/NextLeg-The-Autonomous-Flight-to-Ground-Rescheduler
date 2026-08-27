@@ -6,7 +6,15 @@
     "moduleResolution": "bundler",
     "allowSyntheticDefaultImports": true,
     "strict": true,
-    "types": ["node"]
+    "types": ["node"],
+    // A composite project must emit (TS6310), so this can't be `noEmit`.
+    // Route the output to a build-cache directory instead of alongside
+    // vite.config.ts - Vite transpiles that file itself when loading it and
+    // never reads this compiled output, so leaving it in the source tree
+    // only risks a stale vite.config.js silently shadowing vite.config.ts
+    // (Vite's config-file search checks .js before .ts).
+    "outDir": "node_modules/.ts-build",
+    "tsBuildInfoFile": "node_modules/.ts-build/tsconfig.node.tsbuildinfo"
   },
   "include": ["vite.config.ts"]
 }

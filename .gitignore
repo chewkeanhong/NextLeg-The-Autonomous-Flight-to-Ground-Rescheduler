@@ -222,3 +222,8 @@ __marimo__/
 
 # NextLeg launcher server logs (run.ps1)
 .nextleg-logs/
+
+# NextLeg demo database - regenerated fresh by seed_db.py on every run.ps1
+# launch, so it's runtime state, not source: tracking it just produces
+# perpetual, meaningless diffs as the app runs.
+nextleg.db
