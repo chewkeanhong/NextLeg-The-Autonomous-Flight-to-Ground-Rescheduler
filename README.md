@@ -68,9 +68,12 @@ Every step publishes a human-readable trace to an in-process event bus
    hotel message; set `NEXTLEG_DASHSCOPE_API_KEY` to activate it (see
    `.env.example`). `DEPLOYMENT.md` covers hosting the backend itself on
    Alibaba Cloud ECS.
-3. **Qoder** — used as part of the development process for this
-   submission. <!-- TODO: replace with a one-line description of what was
-   built/done in Qoder, so this is specific rather than generic. -->
+3. **Qoder** — used during development in two concrete ways: (a) Qoder's
+   Sandbox-route discovery guide was what led to finding that `SIN → SZB`
+   is a working Atlas Sandbox route pair after `SIN → KUL` returned
+   `INTERNAL_ERROR`, which is why that route anchors every real-Atlas
+   scenario in this project; (b) Qoder's built-in Qwen3.8 model AI agent
+   was used as a coding assistant throughout the build.
 
 ## Getting started
 
@@ -168,7 +171,7 @@ app/
   services/
     agent_engine.py       Disruption monitor, transit calculator, execution
                            orchestrator, and FlightRebookingAgent
-    atlas_service.py      Ground-transit sandbox facade (mock, documented as such)
+    atlas_service.py      Simulated flight status/delay facade (mock, documented as such)
     atlas_cli.py           Real atlas-flight CLI wrapper (search/verify/order/pay)
     ai_reasoning.py         DashScope (Qwen) reasoning, with deterministic fallback
     routing.py               Real OSRM road-distance/duration for Grab legs

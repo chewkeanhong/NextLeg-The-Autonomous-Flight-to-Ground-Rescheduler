@@ -81,6 +81,6 @@ TLS + caching.
 ## Environment variables
 
 See `.env.example` at the repo root for the full list (Atlas CLI path/
-timeout, `ATLAS_LIVE_BOOKING_ENABLED`, DashScope key/model/base URL,
+timeout, `NEXTLEG_ATLAS_LIVE_BOOKING_ENABLED`, DashScope key/model/base URL,
 simulation toggles). Nothing here is required for the app to boot — every
 live-integration setting degrades to a safe fallback when unset.
