@@ -189,13 +189,6 @@ DEPLOYMENT.md              Alibaba Cloud deployment guide (ECS)
 * Atlas exposes no live delay/IRROPS feed to hackathon participants, so
   disruption detection is necessarily simulated (see the table above) — this
   is a platform constraint, not a shortcut taken for convenience.
-* `FlightRebookingAgent`'s live route is validated against Singapore →
-  Subang (`SIN`→`SZB`) — confirmed live against Sandbox search
-  (`atlas-flight search --origin SIN --destination SZB ...`). Note Atlas's
-  Sandbox inventory does **not** cover Kuala Lumpur Intl (`KUL`) —
-  `SIN`→`KUL` searches return `INTERNAL_ERROR` — so `SZB` (Subang) is the
-  real, bookable Sandbox airport for Kuala Lumpur, not `KUL`. Arbitrary
-  airport pairs beyond this validated route remain untested.
 * All real Atlas API calls this project makes are confined to that one
   `SIN`→`SZB` search/verify/order/pay in stage 1 of the demo. The stage-1
   delay (SQ322) and stage-2 delay (OD817 itself) are both simulated, like
