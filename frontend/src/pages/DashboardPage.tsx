@@ -172,7 +172,18 @@ export function DashboardPage() {
       const result = await resetDemoTrip();
       // Wipe the local trace and the acknowledged/rescheduled UX flags so
       // the panel and modal behave exactly like a fresh process start.
+      // clear() alone only empties the event trace - `disruption` and
+      // `rebooking` are DERIVED from that trace so they correctly fall back
+      // to null/empty on the next render, closing DisruptionModal and
+      // FlightRebookingModal automatically. pendingApproval and
+      // transportNotice are separate pieces of state that clear() never
+      // touches, so a still-open ApprovalModal or TransportNoticeModal
+      // would otherwise be left stuck on screen after Reset even though
+      // the backend has already superseded/cleared them - close both
+      // explicitly here too.
       clear();
+      resolveApproval();
+      dismissTransportNotice();
       setAcknowledgedKey(null);
       setAcknowledgedRebookingKey(null);
       setHasAcknowledgedReschedule(false);
@@ -187,7 +198,13 @@ export function DashboardPage() {
     } finally {
       setResetting(false);
     }
-  }, [clear, loadItinerary, setHasAcknowledgedReschedule]);
+  }, [
+    clear,
+    resolveApproval,
+    dismissTransportNotice,
+    loadItinerary,
+    setHasAcknowledgedReschedule,
+  ]);
 
   return (
     <div className="flex h-full flex-col">
