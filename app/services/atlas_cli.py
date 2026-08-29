@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import string
 import subprocess
@@ -78,6 +79,16 @@ def _run(args: list[str], *, input_text: str | None = None) -> dict[str, Any]:
     """
 
     cmd = [settings.ATLAS_FLIGHT_CLI_PATH, *args, "--json"]
+    # This backend's own interpreter (a uv-managed venv) sets PYTHONHOME in
+    # its process environment, pointing at ITS OWN base CPython install.
+    # subprocess.run() inherits that by default, and the atlas-flight CLI is
+    # a SEPARATE uv-tool-installed Python build - inheriting our PYTHONHOME
+    # hijacks its stdlib resolution and crashes it with an "SRE module
+    # mismatch" AssertionError before it ever gets to run. Strip both so the
+    # CLI resolves its own interpreter's stdlib normally.
+    env = os.environ.copy()
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
     try:
         proc = subprocess.run(
             cmd,
@@ -85,6 +96,7 @@ def _run(args: list[str], *, input_text: str | None = None) -> dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=settings.ATLAS_CLI_TIMEOUT_SECONDS,
+            env=env,
         )
     except FileNotFoundError as exc:
         raise AtlasCliUnavailable(

@@ -127,11 +127,17 @@ _MYT = timezone(timedelta(hours=8), name="MYT")
 # Japan Standard Time (UTC+9): used by FlightRebookingAgent, whose live Atlas
 # Sandbox route (NRT <-> KIX) is Japan-domestic.
 _JST = timezone(timedelta(hours=9), name="JST")
-# Demo business rule: on the KLIA -> Seremban corridor the KTM Komuter service
-# ceases operations for the night once the flight's new ETA passes this cutoff,
-# and only resumes at _RAIL_SERVICE_RESUME the next morning. The closed window
-# therefore wraps across midnight (23:30 -> 05:00).
-_KLIA_SEREMBAN_CORRIDOR = ("KUL", "Seremban")
+# Demo business rule: real KTM Komuter service does not run 24/7 on any
+# corridor, so on each (arrival airport, rail destination) pair below the
+# service ceases operations for the night once the flight's new ETA passes
+# this cutoff, and only resumes at _RAIL_SERVICE_RESUME the next morning.
+# The closed window therefore wraps across midnight (23:30 -> 05:00).
+_RAIL_NIGHT_CLOSURE_CORRIDORS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("KUL", "Seremban"),  # ATLASKL2: KLIA -> Seremban Komuter line.
+        ("SZB", "KL Sentral"),  # ATLASKL1: Subang Jaya -> KL Sentral Komuter line.
+    }
+)
 _RAIL_NIGHT_CUTOFF = time(23, 30)
 _RAIL_SERVICE_RESUME = time(5, 0)
 # Delays up to this many minutes still warrant a door-to-door night-fare Grab;
@@ -623,31 +629,48 @@ class TransitCalculatorAgent:
                 {"traveler_type": traveler_type},
             )
 
-        # -- Geographic corridor rule: KLIA -> Seremban night cutoff --------
-        # The KTM Komuter to Seremban stops running for the night; if the new
-        # ETA lands after the cutoff we must not even attempt a rail rebooking.
+        # -- Geographic corridor rule: night rail cutoff ---------------------
+        # KTM Komuter stops running for the night on these corridors; if the
+        # new ETA lands after the cutoff we must not even attempt a rail
+        # rebooking.
         rail_closed = False
         rail_closure_reason = ""
         night_fallback: str | None = None
         delay_min = state.flight.delay_minutes
 
         corridor_match = (
-            state.flight.destination == _KLIA_SEREMBAN_CORRIDOR[0]
-            and state.ktm is not None
-            and state.ktm.destination == _KLIA_SEREMBAN_CORRIDOR[1]
+            state.ktm is not None
+            and (state.flight.destination, state.ktm.destination)
+            in _RAIL_NIGHT_CLOSURE_CORRIDORS
         )
         local_eta = _to_local(arrival)
+        # Check the train's ACTUAL scheduled departure (post-transfer-buffer,
+        # rounded to the next hourly slot - the real value the reschedule
+        # would book), not the raw flight arrival: immigration + baggage +
+        # the transfer buffer (75m by default off an airport with no
+        # KLIA-style short walk) can push the earliest boardable train well
+        # past midnight even when the flight itself lands before the
+        # cutoff - e.g. a 22:21 arrival can still need a 01:00 train once
+        # the transfer and hourly rounding are added, and that train
+        # genuinely would not exist.
+        rail_departure_check = (
+            _to_local(_next_hourly_slot(ktm_earliest)) if corridor_match else local_eta
+        )
         closed_window = (
-            _rail_night_window(local_eta)
+            _rail_night_window(rail_departure_check)
             if corridor_match and not rail_bypassed
             else None
         )
         if closed_window is not None:
             window_close, window_resume = closed_window
             rail_closed = True
+            # state.ktm is guaranteed non-None here (corridor_match required it).
+            assert state.ktm is not None
+            corridor_label = f"{state.flight.destination} -> {state.ktm.destination}"
             rail_closure_reason = (
-                f"KLIA -> Seremban corridor: new ETA {_fmt_local(arrival)} falls "
-                "inside the closed service window ("
+                f"{corridor_label} corridor: the earliest boardable train "
+                f"({rail_departure_check.strftime('%H:%M')} MYT) falls inside "
+                "the closed service window ("
                 f"{window_close.strftime('%H:%M')} - "
                 f"{window_resume.strftime('%H:%M')} MYT); KTM Komuter has "
                 "ceased operations for the night."
@@ -656,14 +679,16 @@ class TransitCalculatorAgent:
                 state.trip_id,
                 self.name,
                 "CALCULATE",
-                f"Geographic rule KLIA -> Seremban: new ETA {_fmt_local(arrival)} "
-                "falls inside the closed service window ("
-                f"{window_close.strftime('%H:%M')} - "
-                f"{window_resume.strftime('%H:%M')} MYT) - KTM Komuter to "
-                "Seremban has ceased operations for the night. Cancelling the "
-                "rail rebooking attempt before it is dispatched.",
-                {"corridor": "KLIA->SEREMBAN",
+                f"Geographic rule {corridor_label}: arrival {_fmt_local(arrival)} "
+                "plus transfer time means the earliest boardable train would "
+                f"depart {rail_departure_check.strftime('%H:%M')} MYT, inside "
+                f"the closed service window ({window_close.strftime('%H:%M')} "
+                f"- {window_resume.strftime('%H:%M')} MYT) - KTM Komuter to "
+                f"{state.ktm.destination} has ceased operations for the night. "
+                "Cancelling the rail rebooking attempt before it is dispatched.",
+                {"corridor": corridor_label,
                  "local_eta": local_eta.isoformat(),
+                 "rail_departure_check": rail_departure_check.isoformat(),
                  "rail_night_cutoff": _RAIL_NIGHT_CUTOFF.strftime("%H:%M"),
                  "rail_closed": True},
             )
@@ -684,8 +709,9 @@ class TransitCalculatorAgent:
                     "CALCULATE",
                     f"Delay of {delay_min} min is within the "
                     f"{_NIGHT_GRAB_MAX_DELAY_MIN} min night-transfer window -> "
-                    "falling back to a door-to-door night-fare Grab to "
-                    "Seremban (midnight surcharge applies).",
+                    "falling back to a door-to-door night-fare Grab"
+                    + (f" to {hotel.hotel_name}" if hotel is not None else "")
+                    + " (midnight surcharge applies).",
                     {"night_fallback": "NIGHT_GRAB",
                      "delay_minutes": delay_min},
                 )
@@ -1626,7 +1652,7 @@ class ExecutionOrchestratorAgent:
         payload = {
             "passenger_name": state.passenger.name,
             "contact": state.passenger.contact,
-            "airport": "KLIA",
+            "airport": state.flight.destination or "KLIA",
             "check_in": state.flight.estimated_arrival.isoformat(),
             "reason": plan.rail_closure_reason,
         }
@@ -1678,15 +1704,20 @@ def _parse_atlas_ts(value: str, tzinfo: timezone) -> datetime:
     return datetime.strptime(value, "%Y%m%d%H%M").replace(tzinfo=tzinfo)
 
 
-def _fmt_jst(dt: datetime) -> str:
-    """Short HH:MM JST label - FlightRebookingAgent's route is Japan-domestic.
+def _fmt_conn_tz(dt: datetime, tzinfo: timezone) -> str:
+    """Short HH:MM label in the connecting flight's own local timezone.
 
+    FlightRebookingAgent now supports more than one live-Atlas Sandbox
+    route (Japan-domestic NRT/KIX at UTC+9, Singapore/Malaysia SIN/SZB at
+    UTC+8), so the label is derived from the connection's own tzinfo
+    (``_JST``/``_MYT`` - both constructed with ``name=`` so ``%Z`` renders
+    the right abbreviation) rather than hardcoded to one region.
     Deliberately separate from the module's ``_fmt_local`` (hardcoded to
     Malaysia Time for the KLIA ground-transit corridor rules) so this
     agent's traces are never mislabeled with the wrong timezone.
     """
 
-    return dt.astimezone(_JST).strftime("%H:%M JST")
+    return dt.astimezone(tzinfo).strftime("%H:%M %Z")
 
 
 class FlightRebookingAgent:
@@ -1722,6 +1753,18 @@ class FlightRebookingAgent:
             return None
 
         arrival = state.flight.estimated_arrival
+        # Derived from the CONNECTING flight's own tzinfo (set correctly
+        # per-route in mock_store: _JST for NRT/KIX, _MYT for SIN/SZB) -
+        # deliberately NOT from state.flight.estimated_arrival, which for a
+        # DB-tracked trip (e.g. ATLASKL1) always comes back re-tagged UTC by
+        # TZDateTime (app/database.py: correct instant, but the tzinfo
+        # LABEL is always UTC, never the true local offset - see its
+        # docstring). Using that would mis-tag Atlas's raw HHMM offer times
+        # as UTC instead of local, shifting every parsed offer by the local
+        # UTC offset and corrupting the earliest-bookable-offer comparison.
+        # connecting_flight is pure mock_store data and never touches the
+        # DB, so its tzinfo is always the correct, original one.
+        conn_tz = connecting.scheduled_departure.tzinfo or timezone.utc
         cutoff = connecting.scheduled_departure - timedelta(
             minutes=settings.MIN_CONNECTION_MINUTES
         )
@@ -1731,10 +1774,11 @@ class FlightRebookingAgent:
                 triggered=False,
                 outcome="NOT_TRIGGERED",
                 reasoning=(
-                    f"New arrival {_fmt_jst(arrival)} still leaves "
+                    f"New arrival {_fmt_conn_tz(arrival, conn_tz)} still leaves "
                     f">= {settings.MIN_CONNECTION_MINUTES}m before connecting "
                     f"flight {connecting.flight_number} at "
-                    f"{_fmt_jst(connecting.scheduled_departure)}; connection safe."
+                    f"{_fmt_conn_tz(connecting.scheduled_departure, conn_tz)}; "
+                    "connection safe."
                 ),
             )
             state.flight_rebooking = result
@@ -1742,23 +1786,24 @@ class FlightRebookingAgent:
 
         await event_bus.publish(
             state.trip_id, self.name, "MONITOR",
-            f"Connection at risk: new arrival {_fmt_jst(arrival)} leaves less "
-            f"than {settings.MIN_CONNECTION_MINUTES}m before connecting flight "
-            f"{connecting.flight_number} ({connecting.origin} -> "
-            f"{connecting.destination}) departing "
-            f"{_fmt_jst(connecting.scheduled_departure)}. Connection will be "
-            "missed - searching Atlas for a replacement.",
-            {"connecting_flight": connecting.flight_number,
+            f"Connection at risk: new arrival {_fmt_conn_tz(arrival, conn_tz)} "
+            f"leaves less than {settings.MIN_CONNECTION_MINUTES}m before "
+            f"connecting flight {connecting.flight_number} ({connecting.origin} "
+            f"-> {connecting.destination}) departing "
+            f"{_fmt_conn_tz(connecting.scheduled_departure, conn_tz)}. "
+            "Connection will be missed - searching Atlas for a replacement.",
+            {"provider": "ATLAS",
+             "connecting_flight": connecting.flight_number,
              "scheduled_departure": connecting.scheduled_departure.isoformat(),
              "new_arrival": arrival.isoformat()},
         )
         state.log_action(
             self.name, "MISSED_CONNECTION_DETECTED",
             reasoning=(
-                f"Arrival {_fmt_jst(arrival)} is after the "
+                f"Arrival {_fmt_conn_tz(arrival, conn_tz)} is after the "
                 f"{settings.MIN_CONNECTION_MINUTES}m cutoff for "
                 f"{connecting.flight_number} at "
-                f"{_fmt_jst(connecting.scheduled_departure)}."
+                f"{_fmt_conn_tz(connecting.scheduled_departure, conn_tz)}."
             ),
             data={"scheduled_departure": connecting.scheduled_departure.isoformat()},
         )
@@ -1771,7 +1816,7 @@ class FlightRebookingAgent:
             )
 
         try:
-            return await self._rebook_via_atlas(state, connecting, arrival)
+            return await self._rebook_via_atlas(state, connecting, arrival, conn_tz)
         except atlas_cli.AtlasCliUnavailable as exc:
             return await self._unavailable(
                 state, connecting, f"Atlas CLI unavailable: {exc}"
@@ -1823,6 +1868,7 @@ class FlightRebookingAgent:
         state: PassengerTripState,
         connecting: ConnectingFlightState,
         arrival: datetime,
+        conn_tz: timezone,
     ) -> FlightRebookingResult:
         """The live sequence: sandbox pin -> search -> verify -> order -> pay."""
 
@@ -1835,7 +1881,7 @@ class FlightRebookingAgent:
                 auth,
             )
 
-        depart_date = arrival.astimezone(_JST).date().isoformat()
+        depart_date = arrival.astimezone(conn_tz).date().isoformat()
         search_resp = await atlas_cli.search(
             origin=connecting.origin,
             destination=connecting.destination,
@@ -1846,7 +1892,7 @@ class FlightRebookingAgent:
         earliest_ok = arrival + timedelta(minutes=settings.MIN_CONNECTION_MINUTES)
 
         def _departure(offer: dict) -> datetime:
-            return _parse_atlas_ts(offer["segments"][0]["departure_time"], _JST)
+            return _parse_atlas_ts(offer["segments"][0]["departure_time"], conn_tz)
 
         candidates = sorted(
             (
@@ -1858,20 +1904,21 @@ class FlightRebookingAgent:
         if not candidates:
             raise ValueError(
                 f"No bookable {connecting.origin}->{connecting.destination} "
-                f"offers on {depart_date} depart after {_fmt_jst(earliest_ok)}."
+                f"offers on {depart_date} depart after "
+                f"{_fmt_conn_tz(earliest_ok, conn_tz)}."
             )
         chosen = candidates[0]
         seg_out = chosen["segments"][0]
         seg_in = chosen["segments"][-1]
-        new_departure = _parse_atlas_ts(seg_out["departure_time"], _JST)
-        new_arrival = _parse_atlas_ts(seg_in["arrival_time"], _JST)
+        new_departure = _parse_atlas_ts(seg_out["departure_time"], conn_tz)
+        new_arrival = _parse_atlas_ts(seg_in["arrival_time"], conn_tz)
 
         await event_bus.publish(
             state.trip_id, self.name, "CALCULATE",
             f"Live Atlas search found {len(offers)} {connecting.origin}->"
             f"{connecting.destination} offer(s) on {depart_date}; earliest "
             f"bookable replacement is {seg_out['flight_number']} departing "
-            f"{_fmt_jst(new_departure)} ({chosen['currency']} "
+            f"{_fmt_conn_tz(new_departure, conn_tz)} ({chosen['currency']} "
             f"{chosen['total_price']:.2f}).",
             {"provider": "ATLAS", "offer_id": chosen["offer_id"],
              "flight_number": seg_out["flight_number"],
@@ -1926,8 +1973,8 @@ class FlightRebookingAgent:
                 f"Missed connection {connecting.flight_number}; live Atlas "
                 f"Sandbox booking {odata['order_no']} confirmed onto "
                 f"{seg_out['flight_number']} departing "
-                f"{_fmt_jst(new_departure)}, arriving "
-                f"{_fmt_jst(new_arrival)}."
+                f"{_fmt_conn_tz(new_departure, conn_tz)}, arriving "
+                f"{_fmt_conn_tz(new_arrival, conn_tz)}."
             ),
             new_flight_number=seg_out["flight_number"],
             new_departure=new_departure,
@@ -1943,8 +1990,8 @@ class FlightRebookingAgent:
             f"Live Atlas booking CONFIRMED: order {odata['order_no']}, ticket "
             f"{result.atlas_ticket_number}, onto {seg_out['flight_number']} "
             f"({connecting.origin} -> {connecting.destination}) departing "
-            f"{_fmt_jst(new_departure)}. This is a real Atlas Sandbox "
-            "order, not a simulated one.",
+            f"{_fmt_conn_tz(new_departure, conn_tz)}. This is a real Atlas "
+            "Sandbox order, not a simulated one.",
             {"provider": "ATLAS", "order_no": odata["order_no"],
              "airline_pnr": result.atlas_airline_pnr,
              "ticket_number": result.atlas_ticket_number,
@@ -2031,6 +2078,61 @@ async def _load_hotel_for_trip(trip_id: str) -> HotelBooking | None:
         return None
 
 
+async def _persist_rebooked_flight(
+    trip_id: str,
+    rebooking: FlightRebookingResult,
+    connecting: ConnectingFlightState,
+) -> None:
+    """Permanently graduate the tracked flight to the one Atlas rebooked.
+
+    Called once per confirmed rebooking (``rebooking.outcome == "BOOKED"``).
+    Unlike the temporary swap in :func:`run_trip_agent_loop` (scoped to one
+    ground-transit calculation, then restored), this permanently updates
+    both the in-memory sandbox and the SQLite ``FlightBooking`` row so every
+    future fetch - the dashboard's Live Itinerary panel, a later disruption
+    on this same trip - sees the REBOOKED flight as the current one. The
+    now-consumed ``connecting_flight`` is cleared so a later disruption on
+    this trip never tries to rebook it again (there is nothing left to
+    miss - it's already the current flight).
+    """
+
+    trip = mock_store.TRIPS.get(trip_id)
+    if trip is not None:
+        flight = trip["flight"]
+        flight["flight_number"] = rebooking.new_flight_number or flight["flight_number"]
+        flight["origin"] = connecting.origin
+        flight["destination"] = connecting.destination
+        flight["status"] = FlightStatus.ON_TIME.value
+        if rebooking.new_departure is not None:
+            flight["scheduled_departure"] = rebooking.new_departure
+            flight["estimated_departure"] = rebooking.new_departure
+        if rebooking.new_arrival is not None:
+            flight["scheduled_arrival"] = rebooking.new_arrival
+            flight["estimated_arrival"] = rebooking.new_arrival
+        trip["connecting_flight"] = None
+
+    try:
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(FlightBooking).where(FlightBooking.pnr == trip_id)
+            )
+            booking = result.scalar_one_or_none()
+            if booking is not None:
+                booking.flight_number = (
+                    rebooking.new_flight_number or booking.flight_number
+                )
+                booking.origin = connecting.origin
+                booking.destination = connecting.destination
+                if rebooking.new_arrival is not None:
+                    booking.scheduled_arrival = rebooking.new_arrival
+                booking.current_status = "ON_TIME"
+                await session.commit()
+    except Exception as exc:  # noqa: BLE001 - persistence must never crash the agent loop
+        logger.warning(
+            "Could not persist rebooked flight for trip %s: %s", trip_id, exc
+        )
+
+
 async def run_trip_agent_loop(
     trip_id: str,
     *,
@@ -2088,13 +2190,52 @@ async def run_trip_agent_loop(
     # most time-critical repair) via the real, live Atlas API. It is a no-op
     # (returns None) for the common case of a trip with no connecting flight.
     rebooking = await flight_rebooker.maybe_rebook(state)
+    connecting = state.connecting_flight
+    rebooking_confirmed = (
+        rebooking is not None
+        and rebooking.outcome == "BOOKED"
+        and connecting is not None
+        and rebooking.new_arrival is not None
+    )
+
+    # When the connection was actually missed and live-rebooked, ground
+    # transit must be planned off the REBOOKED flight's arrival airport and
+    # time (e.g. OD817 landing SZB at 21:00), not the original inbound
+    # leg's (e.g. SQ322 landing SIN at 11:30) - otherwise Grab/KTM would be
+    # sequenced from the wrong airport at the wrong time. TransitCalculator
+    # Agent/ExecutionOrchestratorAgent only ever read state.flight, so a
+    # temporary swap (restored right after planning, before any other agent
+    # or the passenger notification runs) is all that's needed - no changes
+    # to either agent's own logic.
+    original_flight = state.flight
+    if rebooking_confirmed:
+        state.flight = original_flight.model_copy(
+            update={
+                "flight_number": rebooking.new_flight_number
+                or original_flight.flight_number,
+                "destination": connecting.destination,
+                "scheduled_arrival": rebooking.new_arrival,
+                "estimated_arrival": rebooking.new_arrival,
+                "delay_minutes": 0,
+                "status": FlightStatus.ON_TIME,
+            }
+        )
 
     plan = await calculator.calculate(
         state, user=user, traveler_type=traveler_type, hotel=hotel
     )
+    state.flight = original_flight  # restore for notification/display/logging
+
     results = await executor.execute(
         state, plan, force_ktm_soldout=force_ktm_soldout
     )
+
+    if rebooking_confirmed:
+        # Permanently graduate the tracked flight to the rebooked one (mock
+        # store + DB), so the Live Itinerary panel and any LATER disruption
+        # on this same trip see the rebooked flight as current, and never
+        # try to rebook the now-consumed connecting flight again.
+        await _persist_rebooked_flight(trip_id, rebooking, connecting)
 
     ground_status = _derive_final_status(results)
     # Fold the flight-rebooking outcome into the trip's overall status: a

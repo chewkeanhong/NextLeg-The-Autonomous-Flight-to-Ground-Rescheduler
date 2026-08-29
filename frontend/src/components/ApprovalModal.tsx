@@ -7,6 +7,12 @@ interface ApprovalModalProps {
   request: HumanApprovalRequest | null;
   /** Called after approval succeeds so the parent closes the overlay. */
   onResolved: () => void;
+  /** The hotel penalty already paid from an EARLIER run on this trip (0 if
+   * this is the first negotiation). HospitalityAgent always recomputes its
+   * penalty as a fresh total against the original check-in time rather
+   * than stacking on a prior run's fee, so `request.penalty_amount` here
+   * IS the new total - the actual amount still owed is the difference. */
+  priorPenaltyMyr?: number;
 }
 
 /**
@@ -17,7 +23,11 @@ interface ApprovalModalProps {
  * /api/agent/approve-penalty, which unpauses the agent so it can finalize
  * the hotel negotiation while the event stream continues in the background.
  */
-export function ApprovalModal({ request, onResolved }: ApprovalModalProps) {
+export function ApprovalModal({
+  request,
+  onResolved,
+  priorPenaltyMyr = 0,
+}: ApprovalModalProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -41,6 +51,11 @@ export function ApprovalModal({ request, onResolved }: ApprovalModalProps) {
 
   const currency = request.currency ?? "MYR";
   const amount = request.penalty_amount.toFixed(2);
+  // request.penalty_amount is always the FULL new total (see
+  // HospitalityAgent._compute_penalty - computed fresh against the
+  // original check-in time every run, never incrementally). So the actual
+  // amount still owed is the total minus whatever was already paid.
+  const topUp = Math.max(0, request.penalty_amount - priorPenaltyMyr);
 
   return (
     <div
@@ -68,16 +83,34 @@ export function ApprovalModal({ request, onResolved }: ApprovalModalProps) {
           </div>
         </div>
 
-        <p className="text-sm leading-relaxed text-slate-300">
-          <span className="font-semibold text-slate-100">
-            {request.hotel_name}
-          </span>{" "}
-          requires a{" "}
-          <span className="font-mono font-semibold text-amber-300">
-            {currency} {amount}
-          </span>{" "}
-          fee to hold your room.
-        </p>
+        {priorPenaltyMyr > 0 ? (
+          <p className="text-sm leading-relaxed text-slate-300">
+            <span className="font-semibold text-slate-100">
+              {request.hotel_name}
+            </span>{" "}
+            requires topping up{" "}
+            <span className="font-mono font-semibold text-amber-300">
+              {currency} {topUp.toFixed(2)}
+            </span>{" "}
+            to bring your hotel penalty to{" "}
+            <span className="font-mono font-semibold text-amber-300">
+              {currency} {amount}
+            </span>{" "}
+            (you already paid {currency} {priorPenaltyMyr.toFixed(2)} after the
+            earlier rebooking).
+          </p>
+        ) : (
+          <p className="text-sm leading-relaxed text-slate-300">
+            <span className="font-semibold text-slate-100">
+              {request.hotel_name}
+            </span>{" "}
+            requires a{" "}
+            <span className="font-mono font-semibold text-amber-300">
+              {currency} {amount}
+            </span>{" "}
+            fee to hold your room.
+          </p>
+        )}
 
         <p className="mt-3 text-xs text-slate-500">
           This exceeds the agent's autonomous spending limit

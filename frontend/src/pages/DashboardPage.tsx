@@ -4,6 +4,7 @@ import { ItineraryPanel } from "../components/ItineraryPanel";
 import { AgentEventStream } from "../components/AgentEventStream";
 import { ApprovalModal } from "../components/ApprovalModal";
 import { DisruptionModal } from "../components/DisruptionModal";
+import { FlightRebookingModal } from "../components/FlightRebookingModal";
 import { TransportNoticeModal } from "../components/TransportNoticeModal";
 import { RegionClocks } from "../components/RegionClocks";
 import {
@@ -43,6 +44,11 @@ export function DashboardPage() {
   // Local id of the disruption the traveler has acknowledged; a NEW
   // disruption (different id) re-arms the emergency modal.
   const [acknowledgedKey, setAcknowledgedKey] = useState<number | null>(null);
+  // Local id of the FlightRebookingAgent BOOKED confirmation the traveler
+  // has acknowledged; a NEW confirmation (different id) re-arms the
+  // rebooking-success modal.
+  const [acknowledgedRebookingKey, setAcknowledgedRebookingKey] =
+    useState<number | null>(null);
 
   // Fold the live event stream into an itinerary snapshot.
   const snapshot = useMemo(() => deriveItinerary(events), [events]);
@@ -53,9 +59,8 @@ export function DashboardPage() {
     try {
       const data = await getItinerary(ACTIVE_USER_ID);
       setBase(data);
-      // Respect an explicit VITE_TRIP_ID override (e.g. to watch a
-      // sandbox-only demo trip like ATLASNRT1 that has no DB itinerary of
-      // its own) instead of always snapping to the active user's own PNR.
+      // Respect an explicit VITE_TRIP_ID override instead of always
+      // snapping to the active user's own PNR.
       if (data.trip_id && !TRIP_ID_OVERRIDDEN) setTripId(data.trip_id);
     } catch (err) {
       // Non-fatal: the panel shows an "unavailable" placeholder.
@@ -110,6 +115,23 @@ export function DashboardPage() {
   const revealed =
     !disruptionActive || acknowledgedKey === disruption.localId;
 
+  // Rebooking-success overlay: raised once FlightRebookingAgent's real
+  // Atlas order actually confirms - a distinct, later beat from the
+  // emergency disruption modal above (the real search/verify/order/pay
+  // call takes ~60-90s). Gated on `revealed` so it never competes with an
+  // still-open disruption modal for the same run; only ever shown for a
+  // LIVE confirmation, never replayed history.
+  const rebooking = snapshot.flightRebooking;
+  const showRebookingSuccess =
+    revealed &&
+    rebooking.outcome === "BOOKED" &&
+    !rebooking.replayed &&
+    acknowledgedRebookingKey !== rebooking.localId;
+
+  const handleAcknowledgeRebooking = useCallback(() => {
+    if (rebooking.localId != null) setAcknowledgedRebookingKey(rebooking.localId);
+  }, [rebooking.localId]);
+
   useEffect(() => {
     if (doneKey != null && revealed) void loadItinerary();
   }, [doneKey, revealed, loadItinerary]);
@@ -152,6 +174,7 @@ export function DashboardPage() {
       // the panel and modal behave exactly like a fresh process start.
       clear();
       setAcknowledgedKey(null);
+      setAcknowledgedRebookingKey(null);
       setHasAcknowledgedReschedule(false);
       await loadItinerary();
       setResetNote(
@@ -255,9 +278,23 @@ export function DashboardPage() {
         />
       )}
 
+      {/* Rebooking-success overlay: raised once FlightRebookingAgent's real
+          Atlas order confirms - see showRebookingSuccess above for why it's
+          gated on `revealed` instead of racing the emergency overlay. */}
+      {showRebookingSuccess && (
+        <FlightRebookingModal
+          rebooking={rebooking}
+          onAcknowledge={handleAcknowledgeRebooking}
+        />
+      )}
+
       {/* Human-in-the-loop: pauses the viewer until a high penalty is approved.
           Sits above the emergency overlay (z-50 vs z-40). */}
-      <ApprovalModal request={pendingApproval} onResolved={resolveApproval} />
+      <ApprovalModal
+        request={pendingApproval}
+        onResolved={resolveApproval}
+        priorPenaltyMyr={snapshot.priorHotelPenaltyMyr}
+      />
     </div>
   );
 }

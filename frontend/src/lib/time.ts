@@ -27,6 +27,7 @@ export function toTimestamp(iso: string | null | undefined): string {
 export const AIRPORT_TIMEZONES: Record<string, string> = {
   SIN: "Asia/Singapore",
   KUL: "Asia/Kuala_Lumpur",
+  SZB: "Asia/Kuala_Lumpur", // Subang - same zone as KUL (both UTC+8, like SIN).
   CGK: "Asia/Jakarta",
   NRT: "Asia/Tokyo",
   KIX: "Asia/Tokyo",

@@ -110,9 +110,16 @@ export function DisruptionModal({
 }: DisruptionModalProps) {
   if (!disruption) return null;
 
-  const { grab, ktm, hotel, transitHotel } = snapshot;
+  const { grab, ktm, hotel, transitHotel, flightRebooking } = snapshot;
   const flight = base?.flight ?? null;
   const currency = base?.hotel?.currency ?? "MYR";
+
+  // True while FlightRebookingAgent's real Atlas search/order/pay sequence
+  // is still running: the connecting flight's actual departure/arrival
+  // isn't known yet, so any hotel check-in time computed from it right now
+  // would just be a guess against the OLD (missed) connection's numbers.
+  const rebookingInProgress =
+    flightRebooking.triggered && flightRebooking.outcome === "PENDING";
 
   // -- Ground transit "after" state ---------------------------------------
   const grabAfter = grab.pickup ? (
@@ -140,7 +147,9 @@ export function DisruptionModal({
   // Negotiated hotel arrival = new ETA + the originally planned ground
   // transfer (original check-in - scheduled arrival), keeping the timeline
   // logical (you cannot check in before the Grab drops you off).
-  const hotelAfter = disruption.newEta ? (
+  const hotelAfter = rebookingInProgress ? (
+    <Pending />
+  ) : disruption.newEta ? (
     toClock(
       applyOffset(
         disruption.newEta,
@@ -151,7 +160,9 @@ export function DisruptionModal({
   ) : (
     <Pending />
   );
-  const receptionStatus = hotel.receptionistNotified
+  const receptionStatus = rebookingInProgress
+    ? "Awaiting rebooked flight details…"
+    : hotel.receptionistNotified
     ? hotel.escalated
       ? "Escalated past no-show deadline"
       : "Notified — room held"

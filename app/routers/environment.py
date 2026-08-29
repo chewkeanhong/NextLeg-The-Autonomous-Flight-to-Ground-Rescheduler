@@ -1,12 +1,15 @@
 """Manual trigger for the autonomous environment simulator.
 
-The background APScheduler job runs every ``SIMULATION_SCAN_INTERVAL_SECONDS``
-on its own, but demos benefit from firing a disruption on demand. This router
-exposes that capability:
+The main flow is the scripted, two-stage story that arms itself on first
+dashboard connection (see environment_simulation.py's module docstring) -
+no manual trigger needed. This router exposes a SEPARATE, purely on-demand
+escape hatch, never auto-armed, so it can never race that sequence:
 
-* ``POST /api/simulate/environment`` - force-run one environment scan now.
-  A disruption is guaranteed if any flight is still eligible (probability gate
+* ``POST /api/simulate/environment`` - force-run one extra disruption now.
+  A disruption is guaranteed if the trip is still eligible (probability gate
   bypassed), so the full agent reasoning cascade streams immediately.
+* ``POST /api/simulate/environment/reset`` - the dashboard's RESET button:
+  restore the trip to on-time and re-arm stage 1.
 * ``GET /api/simulate/environment/status`` - inspect scheduler + disruption state.
 """
 
@@ -20,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.config import settings
 from app.services.environment_simulation import (
     DISRUPTED_PNRS,
+    STAGE1_DELAY_SECONDS,
     scheduler,
     reset_demo_trip,
     run_environment_scan,
@@ -105,8 +109,10 @@ class ResetResponse(BaseModel):
     next_disruption_seconds: int = Field(
         ...,
         description=(
-            "The re-armed scheduler will force a disruption this many "
-            "seconds from now - identical to a cold process start."
+            "Stage 1 (the missed-connection real-Atlas rebooking) fires "
+            "this many seconds from now - identical to a cold process "
+            "start. Stage 2 (the weather reschedule) follows ~30s after "
+            "stage 1 actually finishes, not on a fixed clock."
         ),
     )
 
@@ -114,23 +120,22 @@ class ResetResponse(BaseModel):
 @router.post(
     "/environment/reset",
     response_model=ResetResponse,
-    summary="Reset the demo trip to on-time and re-arm the 30s auto-disruption",
+    summary="Reset the demo trip to on-time and re-arm the two-stage demo",
 )
 async def reset_environment() -> ResetResponse:
     """Reproduce a cold start without restarting the backend.
 
     Clears all disruption state (SQLite status, sandbox data, cached plan,
-    event history) back to a pristine on-time trip, and re-arms the
-    background scheduler so the very next tick - exactly
-    ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` away - is a guaranteed,
-    probability-gate-bypassed disruption. No further action is needed; the
-    dashboard's DISRUPTION_DETECTED overlay raises on its own when it fires.
+    event history) back to a pristine on-time trip, and re-arms stage 1 so
+    it fires again in ``STAGE1_DELAY_SECONDS``. No further action is
+    needed; the dashboard's DISRUPTION_DETECTED overlay raises on its own
+    when each stage fires.
     """
 
     result = await reset_demo_trip()
     return ResetResponse(
         **result,
-        next_disruption_seconds=settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
+        next_disruption_seconds=STAGE1_DELAY_SECONDS,
     )
 
 

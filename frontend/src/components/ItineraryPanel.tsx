@@ -256,7 +256,28 @@ export function ItineraryPanel({
     );
   }
 
-  const flight = base.flight;
+  // The flight header normally trusts `base` (GET /api/itinerary/{id}),
+  // refetched only once THIS run reaches DONE (see DashboardPage's
+  // doneKey effect) - fine when a run resolves in ~1-2s (the mock
+  // ground-transit-only trips), but FlightRebookingAgent's real Atlas
+  // search/verify/order/pay can take 60-90s, during which base would sit
+  // stale showing the ORIGINAL on-time schedule. While a disruption is
+  // live and THIS run hasn't reached DONE yet (finalStatus still null -
+  // reset at every run boundary, see deriveItinerary), overlay the event
+  // stream's own delay/ETA so the card updates the instant the disruption
+  // is detected, not 90s later. Once DONE fires, trust base again - it
+  // reflects the fully resolved outcome (including a rebooked flight
+  // number), which the raw disruption event alone can't represent.
+  const disruption = snapshot.disruption;
+  const flightInFlight = disruption != null && snapshot.finalStatus == null;
+  const flight = flightInFlight
+    ? {
+        ...base.flight,
+        status: "DELAYED" as const,
+        estimated_arrival: disruption.newEta ?? base.flight.estimated_arrival,
+        delay_minutes: disruption.delayMinutes,
+      }
+    : base.flight;
   const disrupted = snapshot.disruption != null;
 
   // Hotel: negotiated arrival only exists once the agent has acted; the row
@@ -402,8 +423,15 @@ export function ItineraryPanel({
                 )}
                 {snapshot.flightRebooking.price != null && (
                   <>
-                    {" "}({snapshot.flightRebooking.currency}{" "}
-                    {snapshot.flightRebooking.price.toFixed(2)})
+                    {" "}(
+                    <span className="text-slate-500 line-through decoration-slate-500">
+                      {snapshot.flightRebooking.currency}{" "}
+                      {snapshot.flightRebooking.price.toFixed(2)}
+                    </span>{" "}
+                    <span className="font-semibold text-emerald-400">
+                      Free (due to late inbound connection)
+                    </span>
+                    )
                   </>
                 )}
                 .

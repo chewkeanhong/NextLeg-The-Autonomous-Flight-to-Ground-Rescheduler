@@ -31,7 +31,30 @@ function Stop-ProcessTree([System.Diagnostics.Process]$Process) {
     }
 }
 
+# Kill whatever is already listening on a port, so a previous session that
+# was never stopped cleanly (terminal window closed directly instead of
+# Ctrl+C - the most common way this happens) can never leave a stale
+# backend/frontend behind. Without this, THIS launch either fails to bind
+# port 8000 outright (uvicorn) or Vite silently falls back to 5174+ while
+# the browser still opens :5173 - either way you'd land back on the OLD
+# process's already-disrupted/rebooked demo state instead of a fresh one,
+# and it would look like the "reset to on-time" step never happened.
+function Stop-PortListener([int]$Port) {
+    $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    $pids = $conns | Select-Object -ExpandProperty OwningProcess -Unique
+    foreach ($procId in $pids) {
+        if ($procId -and $procId -ne $PID) {
+            Write-Host "[cleanup] Port $Port was still held by a previous run (PID $procId) - stopping it." -ForegroundColor DarkYellow
+            cmd /c "taskkill /PID $procId /T /F" 2>&1 | Out-Null
+        }
+    }
+}
+
 Write-Host "=== NextLeg launcher ===" -ForegroundColor Cyan
+
+# --- 0. Reclaim the ports from any previous, not-cleanly-stopped session ---
+Stop-PortListener -Port 8000
+Stop-PortListener -Port 5173
 
 # --- 1. Backend setup (only when missing, or forced) -----------------------
 if ($Reinstall -or -not (Test-Path $venvPython)) {

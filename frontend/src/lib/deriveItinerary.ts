@@ -95,6 +95,11 @@ export interface FlightRebookingDerived {
   ticketNumber: string | null;
   outcome: "PENDING" | "SAFE" | "BOOKED" | "FAILED" | "UNAVAILABLE" | null;
   reason: string | null;
+  /** Stream-local id of the confirming (BOOKED) event, used to re-arm the
+   * success modal for a NEW rebooking (mirrors DisruptionDerived.localId). */
+  localId: number | null;
+  /** True when folded in from a post-connect history replay (no modal). */
+  replayed: boolean;
 }
 
 export interface ItinerarySnapshot {
@@ -108,6 +113,14 @@ export interface ItinerarySnapshot {
   aiDraftedCount: number;
   delayMinutes: number | null;
   finalStatus: string | null;
+  /** The most recently PAID hotel penalty from an EARLIER run on this trip
+   * (the negotiation reached APPROVED/ESCALATED). HospitalityAgent always
+   * computes its penalty fresh against the ORIGINAL check-in time, not
+   * incrementally on top of a prior run - so a later run's `penaltyMyr` is
+   * already the new full total, not an add-on. This field exists purely so
+   * a later approval/disruption can show the actual top-up owed (new total
+   * minus what's already been paid), not double-count it. */
+  priorHotelPenaltyMyr: number;
 }
 
 function asString(v: unknown): string | null {
@@ -162,10 +175,13 @@ export const emptySnapshot = (): ItinerarySnapshot => ({
     ticketNumber: null,
     outcome: null,
     reason: null,
+    localId: null,
+    replayed: false,
   },
   aiDraftedCount: 0,
   delayMinutes: null,
   finalStatus: null,
+  priorHotelPenaltyMyr: 0,
 });
 
 /** True for the one INFO event every agent run (first disruption AND every
@@ -196,6 +212,15 @@ export function deriveItinerary(events: StreamEvent[]): ItinerarySnapshot {
 
   for (const evt of events) {
     if (isRunBoundary(evt)) {
+      // Bank the run that's about to be wiped: if its hotel negotiation
+      // actually reached a paid outcome, its penalty becomes the new
+      // "already paid" baseline for whatever run comes next - REPLACING,
+      // not adding to, the previous baseline, since HospitalityAgent
+      // recomputes each run's penalty fresh against the original check-in
+      // time rather than stacking on top of the prior run's fee.
+      if (snap.hotel.receptionistNotified && snap.hotel.penaltyMyr != null) {
+        snap.priorHotelPenaltyMyr = snap.hotel.penaltyMyr;
+      }
       const fresh = emptySnapshot();
       snap.grab = fresh.grab;
       snap.ktm = fresh.ktm;
@@ -325,6 +350,8 @@ export function deriveItinerary(events: StreamEvent[]): ItinerarySnapshot {
           orderNo: asString(data.order_no),
           airlinePnr: asString(data.airline_pnr),
           ticketNumber: asString(data.ticket_number),
+          localId: evt.localId,
+          replayed: evt.replayed === true,
         };
       } else if (evt.phase === "ALERT") {
         snap.flightRebooking = {

@@ -15,9 +15,12 @@ import copy
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-# Fixed timezones used by the fixtures (JST for the flight/Grab, MYT for KTM).
-_JST = timezone(timedelta(hours=9))
-_MYT = timezone(timedelta(hours=8))
+# Fixed timezones used by the fixtures (JST for the flight/Grab, MYT for KTM;
+# MYT's UTC+8 offset also covers Singapore/SGT for the SIN/SZB fixture).
+# Named so agent_engine's %Z-based trace formatting renders "JST"/"MYT"
+# instead of a generic "UTC+09:00"/"UTC+08:00" fallback.
+_JST = timezone(timedelta(hours=9), name="JST")
+_MYT = timezone(timedelta(hours=8), name="MYT")
 
 
 def _seed_trips() -> dict[str, dict[str, Any]]:
@@ -100,6 +103,31 @@ def _seed_trips() -> dict[str, dict[str, Any]]:
         # Malaysia fixtures: these PNRs mirror the relational DB seed
         # (seed_db.py) so the background environment simulator can disrupt a
         # DB FlightBooking and hand it straight to the agent loop.
+        #
+        # Full end-to-end storyline, ONE passenger, ONE PNR, two chronological
+        # stages (see environment_simulation.py):
+        #
+        #   Stage 1 (~5s after connect): SQ322 (LHR->SIN) delayed just enough
+        #   to miss the already-booked onward TR474 (SIN->SZB).
+        #   FlightRebookingAgent autonomously rebooks it through the REAL,
+        #   live Atlas Sandbox API (search -> verify -> order -> pay) onto
+        #   OD817 - a genuine Sandbox order, not simulated. The rebooking is
+        #   then PERSISTED (see agent_engine._persist_rebooked_flight): this
+        #   fixture's "flight" and the DB FlightBooking row both permanently
+        #   become OD817 from then on, and "connecting_flight" is cleared -
+        #   the Live Itinerary panel now shows the OD817 plan.
+        #
+        #   Stage 2 (~30s after stage 1 completes): a second, independent
+        #   (weather) delay lands on OD817 itself. No further flight
+        #   rebooking (there is no connecting_flight left to miss) - just the
+        #   ordinary ground-transit + hotel reschedule, exactly like every
+        #   other Malaysia fixture, for whichever traveler profile is active.
+        #
+        # SIN->SZB (not SIN->KUL) because that's the route Atlas Sandbox
+        # genuinely serves - confirmed via a live `atlas-flight search` call
+        # (SIN->KUL returns INTERNAL_ERROR in Sandbox; SIN->SZB does not).
+        # Every REAL Atlas API call this project makes is confined to that
+        # one SIN->SZB search/verify/order/pay in stage 1.
         # ------------------------------------------------------------------
         "ATLASKL1": {
             "passenger": {
@@ -109,80 +137,70 @@ def _seed_trips() -> dict[str, dict[str, Any]]:
                 "student": False,
                 "luggage_count": 1,
             },
+            # The inbound long-haul leg stage 1 disrupts. Permanently
+            # replaced by OD817 once the rebooking is confirmed (see
+            # agent_engine._persist_rebooked_flight).
             "flight": {
                 "pnr": "ATLASKL1",
-                "flight_number": "MH603",
-                "origin": "SIN",
-                "destination": "KUL",
+                "flight_number": "SQ322",
+                "origin": "LHR",
+                "destination": "SIN",
                 "status": "ON_TIME",
-                "scheduled_departure": datetime(2026, 9, 5, 13, 55, tzinfo=_MYT),
-                "estimated_departure": datetime(2026, 9, 5, 13, 55, tzinfo=_MYT),
-                "scheduled_arrival": datetime(2026, 9, 5, 15, 0, tzinfo=_MYT),
-                "estimated_arrival": datetime(2026, 9, 5, 15, 0, tzinfo=_MYT),
+                "scheduled_departure": datetime(2026, 9, 3, 16, 35, tzinfo=_MYT),
+                "estimated_departure": datetime(2026, 9, 3, 16, 35, tzinfo=_MYT),
+                "scheduled_arrival": datetime(2026, 9, 4, 9, 30, tzinfo=_MYT),
+                "estimated_arrival": datetime(2026, 9, 4, 9, 30, tzinfo=_MYT),
             },
+            # Ground transit as originally booked, assuming TR474 lands on
+            # time (13:10) - TransitCalculatorAgent overwrites both once
+            # stage 1's rebooking actually runs, so these are PRE-disruption
+            # placeholder times only (also what the dashboard's initial,
+            # undisrupted "Live Itinerary" view shows).
             "grab": {
                 "ride_booking_id": "GRAB-KL101",
-                "pickup_time": datetime(2026, 9, 5, 15, 40, tzinfo=_MYT),
-                "pickup_location": "KLIA Terminal 1 Arrivals Hall",
+                "pickup_time": datetime(2026, 9, 4, 13, 50, tzinfo=_MYT),
+                "pickup_location": "Subang Airport (SZB) Arrivals Hall",
                 "passenger_name": "Aiman Hafiz",
             },
-            # Onward airport rail option (boards at KLIA itself), timed
-            # chronologically off the 15:00 arrival: 15:40 train -> 16:10
-            # KL Sentral -> 16:30 last-mile Grab -> 16:50 hotel check-in.
-            # After a disruption the transit mode optimizer weighs this
-            # against the door-to-door Grab ride and books only the winning
-            # leg (students always keep the KTM + last-mile Grab chain).
+            # Onward rail option. Unlike KLIA, Subang Airport has no direct
+            # airport rail link, so the KTM leg boards after a short
+            # transfer to the nearest KTM Komuter station (Subang Jaya), not
+            # "at the airport" itself: TransitCalculatorAgent has no
+            # KLIA-style short-walk special case for "Subang Jaya", so it
+            # correctly applies the standard (longer) transfer buffer for
+            # this origin. After a disruption the transit mode optimizer
+            # weighs this against the door-to-door Grab ride and books only
+            # the winning leg (students always keep the KTM + last-mile Grab
+            # chain).
             "ktm": {
                 "ticket_id": "KTM-KL110",
-                "train_number": "KLIA1540",
-                "ticket_class": "KLIA_EXPRESS",
-                "origin": "KLIA",
+                "train_number": "KTM1540",
+                "ticket_class": "KOMUTER",
+                "origin": "Subang Jaya",
                 "destination": "KL Sentral",
-                "departure_time": datetime(2026, 9, 5, 15, 40, tzinfo=_MYT),
+                "departure_time": datetime(2026, 9, 4, 13, 50, tzinfo=_MYT),
                 "passenger_name": "Aiman Hafiz",
                 "passenger_count": 1,
             },
-        },
-        # ------------------------------------------------------------------
-        # Flight-to-flight fixture: no ground legs. A big enough delay makes
-        # the passenger miss their already-booked onward connecting flight
-        # (NRT -> KIX), and FlightRebookingAgent autonomously rebooks it
-        # through the REAL, live Atlas Flight Booking API (Sandbox
-        # environment) - search -> verify -> order -> pay - rather than the
-        # ground-transit mocks the other fixtures exercise. NRT/KIX is used
-        # because it is Atlas's own documented Sandbox rehearsal route.
-        # ------------------------------------------------------------------
-        "ATLASNRT1": {
-            "passenger": {
-                "passenger_id": "PAX-4001",
-                "name": "H. Tanaka",
-                "contact": "h.tanaka@example.com",
-                "student": False,
-                "luggage_count": 1,
-            },
-            "flight": {
-                "pnr": "ATLASNRT1",
-                "flight_number": "JL061",
-                "origin": "LAX",
-                "destination": "NRT",
-                "status": "ON_TIME",
-                "scheduled_departure": datetime(2026, 9, 9, 11, 5, tzinfo=_JST),
-                "estimated_departure": datetime(2026, 9, 9, 11, 5, tzinfo=_JST),
-                "scheduled_arrival": datetime(2026, 9, 10, 6, 0, tzinfo=_JST),
-                "estimated_arrival": datetime(2026, 9, 10, 6, 0, tzinfo=_JST),
-            },
-            "grab": None,
-            "ktm": None,
-            # Already-booked onward domestic flight from the arrival airport.
-            # A delay that eats past (scheduled_departure - MIN_CONNECTION_
-            # MINUTES) triggers the live Atlas rebooking agent.
+            # Already-booked onward domestic flight from Singapore. Verified
+            # bookable against a live Sandbox search on 2026-09-04: TR474
+            # 12:05->13:10 and OD817 19:55->21:00 (both SIN->SZB, SGT == the
+            # _MYT offset used for every timestamp in this trip). SQ322's
+            # 09:30 arrival leaves a 155-minute buffer before TR474's 12:05
+            # departure (vs. the 60-minute MIN_CONNECTION_MINUTES cutoff);
+            # stage 1's fixed 100-minute delay (see STAGE1_DELAY_MINUTES in
+            # environment_simulation.py) comfortably exceeds the 95-minute
+            # minimum needed to break it, so the connection is missed every
+            # run, deterministically (not left to a random roll). Cleared
+            # once the rebooking below
+            # is confirmed - see agent_engine._persist_rebooked_flight.
             "connecting_flight": {
-                "booking_ref": "CXN-NRT1-01",
-                "flight_number": "MM304",
-                "origin": "NRT",
-                "destination": "KIX",
-                "scheduled_departure": datetime(2026, 9, 10, 8, 30, tzinfo=_JST),
-                "passenger_display_name": "H. Tanaka",
+                "booking_ref": "CXN-KL1-01",
+                "flight_number": "TR474",
+                "origin": "SIN",
+                "destination": "SZB",
+                "scheduled_departure": datetime(2026, 9, 4, 12, 5, tzinfo=_MYT),
+                "passenger_display_name": "Aiman Hafiz",
             },
         },
         "ATLASKL2": {

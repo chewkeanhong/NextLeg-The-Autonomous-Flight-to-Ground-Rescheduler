@@ -8,10 +8,22 @@ import {
 } from "../context/UserContext";
 import { saveTravelerPrefs } from "../lib/api";
 
-/** Boundaries for the autonomy budget slider (MYR). */
+/**
+ * Boundaries for the autonomy budget slider (MYR).
+ *
+ * Sized against what the demo actually produces: FlightRebookingAgent's
+ * missed-connection rebooking (stage 1) typically negotiates a MYR 30-60
+ * penalty on its own; the later independent delay (stage 2, landing on the
+ * already-rebooked flight) compounds it further, commonly MYR 250-350 and
+ * up to ~450 at the simulator's maximum roll. 200 (the old max) could
+ * never actually reach "fully autonomous" for a stage-2 penalty - the
+ * slider would top out still short of it. 500 comfortably clears that
+ * ceiling, so both ends of the slider are genuinely demonstrable: low for
+ * human-approval, high for auto-approve.
+ */
 const LIMIT_MIN = 0;
-const LIMIT_MAX = 200;
-const LIMIT_STEP = 5;
+const LIMIT_MAX = 500;
+const LIMIT_STEP = 25;
 
 /** Dropdown options in display order. */
 const TRAVELER_TYPE_ORDER: TravelerType[] = [

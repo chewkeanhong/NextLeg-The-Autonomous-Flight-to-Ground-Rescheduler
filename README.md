@@ -108,17 +108,36 @@ that terminal to stop both servers.
 
 ### What you'll see
 
-The dashboard opens on a clean, on-time itinerary. About 30 seconds after
-your browser connects, the environment simulator autonomously injects a
-disruption (a random cause — a thunderstorm, an ATC ground stop, a
-technical delay) and you watch the multi-agent system react live: ground
-transit gets rescheduled for the active traveler profile, the hotel
-late-checkin gets negotiated, and — for the connecting-flight scenario —
-a real flight gets rebooked through the Atlas Sandbox API.
+The dashboard opens on a clean, on-time itinerary for the single demo trip,
+`ATLASKL1` (Aiman Hafiz): flight `SQ322`, London Heathrow → Singapore,
+already connecting onward to Grand Hyatt Kuala Lumpur via Subang. One
+continuous story then plays out on the same Live Itinerary panel and the
+same Agent Event Stream — no tabs, no manual trigger:
+
+1. **~5 seconds after your browser connects** — `SQ322` is delayed just
+   enough to miss the already-booked onward connection (`TR474`,
+   Singapore → Subang). `FlightRebookingAgent` autonomously rebooks it
+   through the **real, live Atlas Sandbox API** — search → verify → order →
+   pay — producing a genuine Sandbox order number and ticket number, onto
+   `OD817` (Atlas Sandbox does not carry Kuala Lumpur Intl, `KUL` — only
+   `SZB`, confirmed live via `atlas-flight search`). The dashboard's
+   disruption overlay raises with the details, and the full rebooking trace
+   streams into the Agent Event Stream panel.
+2. **Once the rebooking lands** — the Live Itinerary panel updates to show
+   the current plan: `OD817`, and ground transit (Grab / KTM) freshly
+   recalculated off its actual Subang arrival — using real driving-time/
+   distance from the public OSRM routing service — for whichever traveler
+   profile is active, plus the hotel late-checkin negotiation against that
+   real, much-later arrival time.
+3. **~30 seconds after that finishes** — a second, independent disruption
+   (a random cause — a thunderstorm, an ATC ground stop, a technical delay)
+   lands on `OD817` itself. There's no connecting flight left to miss, so
+   this is a second, ordinary ground-transit + hotel reschedule, exactly
+   like the first, for all four traveler profiles.
 
 - **RESET** (top-right of the dashboard) puts the trip back to on-time and
-  re-arms that same 30-second countdown, so you can replay the whole flow
-  as many times as you want without restarting anything.
+  re-arms the whole two-stage story, so you can replay it — real rebooking
+  included — as many times as you want without restarting anything.
 - **Settings** lets you switch the active traveler profile (Business
   Executive / Student / Family Trip / Standard Leisure) and the hotel
   penalty autonomy budget — each change re-plans the trip live.
@@ -133,6 +152,14 @@ Copy `.env.example` to `.env` (or export the variables directly) to turn on:
 
 Everything runs correctly with neither configured — both degrade to their
 deterministic fallback paths. See `.env.example` for the full settings list.
+
+### Manual escape hatch
+
+The two-stage story above needs no manual step, but two exist if you want
+them: `POST /api/simulate/environment` (`/docs`) fires one extra, on-demand
+disruption on `ATLASKL1` outside the scripted flow (never auto-armed, so it
+can't race stage 1/2); `POST /api/simulate/disruption` lets you pick an
+exact `delay_minutes` yourself instead of waiting for the timers.
 
 ## Project layout
 
@@ -159,9 +186,17 @@ DEPLOYMENT.md              Alibaba Cloud deployment guide (ECS)
 * Atlas exposes no live delay/IRROPS feed to hackathon participants, so
   disruption detection is necessarily simulated (see the table above) — this
   is a platform constraint, not a shortcut taken for convenience.
-* `FlightRebookingAgent`'s live route is currently Japan-domestic (NRT↔KIX),
-  matching Atlas's own documented Sandbox rehearsal route; generalizing the
-  connecting-flight scenario to arbitrary airport pairs is straightforward
-  but untested beyond that route.
+* `FlightRebookingAgent`'s live route is validated against Singapore →
+  Subang (`SIN`→`SZB`) — confirmed live against Sandbox search
+  (`atlas-flight search --origin SIN --destination SZB ...`). Note Atlas's
+  Sandbox inventory does **not** cover Kuala Lumpur Intl (`KUL`) —
+  `SIN`→`KUL` searches return `INTERNAL_ERROR` — so `SZB` (Subang) is the
+  real, bookable Sandbox airport for Kuala Lumpur, not `KUL`. Arbitrary
+  airport pairs beyond this validated route remain untested.
+* All real Atlas API calls this project makes are confined to that one
+  `SIN`→`SZB` search/verify/order/pay in stage 1 of the demo. The stage-1
+  delay (SQ322) and stage-2 delay (OD817 itself) are both simulated, like
+  every trip's delay detection (see the table above) — a platform
+  constraint (Atlas exposes no live delay/IRROPS feed), not a shortcut.
 * Ground-transit and hotel provider APIs remain mocked pending access to real
   Grab/KTM/hotel partner APIs, which were out of scope for this hackathon.

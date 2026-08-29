@@ -25,9 +25,7 @@ export const TRIP_ID: string = import.meta.env.VITE_TRIP_ID ?? "ATLASKL1";
 /**
  * True when VITE_TRIP_ID was explicitly set. DashboardPage uses this to stop
  * the itinerary fetch's trip_id from snapping the stream back to the active
- * user's own PNR - e.g. to watch a sandbox-only demo trip (like
- * ATLASNRT1, which has no relational-DB user/itinerary) that has no
- * itinerary of its own.
+ * user's own PNR.
  */
 export const TRIP_ID_OVERRIDDEN: boolean = Boolean(import.meta.env.VITE_TRIP_ID);
 

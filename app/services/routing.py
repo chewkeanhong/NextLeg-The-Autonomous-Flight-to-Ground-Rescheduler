@@ -46,6 +46,7 @@ class RouteEstimate(NamedTuple):
 # turn-by-turn navigation to a specific building entrance.
 KNOWN_POINTS: dict[str, Coordinates] = {
     "KLIA": Coordinates(2.7456, 101.7099),
+    "SZB": Coordinates(3.1319, 101.5492),  # Subang / Sultan Abdul Aziz Shah.
     "KL SENTRAL": Coordinates(3.1341, 101.6866),
     "GRAND HYATT KUALA LUMPUR": Coordinates(3.1575, 101.7126),
     "SEREMBAN": Coordinates(2.7297, 101.9381),
@@ -54,6 +55,7 @@ KNOWN_POINTS: dict[str, Coordinates] = {
 # Free-text/IATA aliases that resolve onto a KNOWN_POINTS key.
 _ALIASES: dict[str, str] = {
     "KUL": "KLIA",  # Kuala Lumpur International's IATA code is the airport.
+    "SUBANG AIRPORT": "SZB",
 }
 
 

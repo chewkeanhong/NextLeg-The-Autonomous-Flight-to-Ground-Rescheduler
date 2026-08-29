@@ -1,44 +1,59 @@
 """Autonomous environment simulator + APScheduler background worker.
 
 This module is what makes NextLeg truly autonomous: instead of waiting for a
-human to press "simulate disruption", an :class:`AsyncIOScheduler` job wakes
-every ``SIMULATION_SCAN_INTERVAL_SECONDS`` and targets the single active demo
-trip (``ATLASKL1``). When the eligibility check passes it runs the
-*environmental reasoning* step - selecting a plausible disruption cause,
-computing a new ETA (45-120 minutes late), persisting it to SQLite and
-mirroring it into the Atlas sandbox - before handing the trip off to the agent
-pipeline:
+human to press "simulate disruption", a background job drives the single
+active demo trip (``ATLASKL1``) through a scripted, two-stage story - no
+manual trigger, no tab to switch:
 
-    EnvironmentSimulator -> DisruptionMonitorAgent -> TransitCalculatorAgent
-                         -> ExecutionOrchestratorAgent -> HospitalityAgent
+    Stage 1 (~STAGE1_DELAY_SECONDS after connect): a deterministic delay on
+    the inbound leg (SQ322, LHR->SIN) misses the already-booked onward
+    connection (TR474, SIN->SZB). FlightRebookingAgent autonomously rebooks
+    it through the REAL, live Atlas Sandbox API (search -> verify -> order ->
+    pay) onto OD817 - a genuine Sandbox order, not simulated. The rebooking
+    is then PERSISTED (see agent_engine._persist_rebooked_flight): the trip's
+    tracked flight permanently becomes OD817 from then on, so the dashboard's
+    Live Itinerary panel picks it up on its next fetch.
+
+    Stage 2 (~STAGE2_DELAY_AFTER_STAGE1_SECONDS after stage 1 actually
+    finishes - not a fixed clock time, since the real Atlas order/pay call
+    can take 60-90s and a fixed delay would race it): a second, independent
+    delay lands on OD817 itself. There is no connecting flight left to miss,
+    so this is an ordinary ground-transit + hotel reschedule, exactly like
+    every other Malaysia fixture, for whichever traveler profile is active.
 
 Every reasoning step is published to the shared :data:`event_bus`, so the
 frontend watching ``/api/ws/trip-stream/{pnr}`` sees the agent think in real
-time.
+time - both stages land on the SAME trip stream, one continuous trace.
 
 Design notes:
-    * The demo ships exactly ONE trip (ATLASKL1); the scan targets it
-      directly - no candidate lists, no random trip selection.
-    * The booking is disrupted at most once per process lifetime (tracked in
-      :data:`DISRUPTED_PNRS`), so repeated scans stay quiet after the demo
-      flight has been healed.
-    * A per-scan probability gate keeps the simulation organic; the manual
-      trigger endpoint bypasses it for deterministic demos.
-    * The job never raises into the scheduler: all failures are logged and
-      surfaced as ALERT events on the trip stream.
+    * Both stages target exactly ONE trip (ATLASKL1) - no candidate lists,
+      no random trip selection, no second PNR/tab.
+    * Stage 1 uses a fixed delay/cause (not random) so the missed
+      connection - and the real Atlas rebooking it triggers - happens every
+      run, deterministically, never left to a probability roll. Stage 2
+      rolls a genuinely random delay/cause, same as a classic weather event.
+    * The booking is disrupted at most once per process lifetime via this
+      auto-flow (tracked in :data:`DISRUPTED_PNRS`); :func:`reset_demo_trip`
+      clears that so RESET replays the whole two-stage story again.
+    * A SEPARATE, purely manual escape hatch (``POST /api/simulate
+      /environment`` -> :func:`run_environment_scan`) still exists for an
+      on-demand extra disruption outside the scripted flow; it is never
+      auto-armed, so it can never race the two-stage sequence.
+    * Neither stage ever raises into the scheduler: all failures are logged
+      and surfaced as ALERT events on the trip stream.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.interval import IntervalTrigger
+from apscheduler.triggers.date import DateTrigger
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import async_session_factory
@@ -57,13 +72,33 @@ from app.services.traveler_prefs import (
 logger = logging.getLogger("nextleg.environment")
 
 AGENT_NAME = "EnvironmentSimulator"
-JOB_ID = "environment-scan"
 
-#: The single active demo trip. The environment simulator targets this one
-#: booking exclusively - there is no multi-trip selection in the demo.
+#: The single active demo trip; both stages target this one booking
+#: exclusively.
 ACTIVE_TRIP_PNR = "ATLASKL1"
 
-#: Plausible disruption causes surfaced during environmental reasoning.
+#: Malaysia Time (UTC+8) - matches app/services/mock_store.py and
+#: seed_db.py's own _MYT, used here only to reset the DB row back to its
+#: seeded SQ322 state (see reset_demo_trip).
+_MYT = timezone(timedelta(hours=8))
+
+# --- Stage 1: deterministic missed-connection rebooking --------------------
+STAGE1_DELAY_SECONDS = 5
+#: SQ322's 155-minute buffer before TR474's 12:05 departure needs > 95
+#: minutes of delay to miss (95-minute MIN_CONNECTION_MINUTES cutoff); 100
+#: comfortably clears that every run. See mock_store.py's ATLASKL1 fixture.
+STAGE1_DELAY_MINUTES = 100
+STAGE1_CAUSE = "Late inbound connection at Singapore Changi"
+STAGE_JOB_ID = "environment-two-stage-demo"
+
+# --- Stage 2: ordinary (random) ground-transit disruption ------------------
+#: Anchored to stage 1's COMPLETION, not to page-connect - the real Atlas
+#: order/pay call reliably takes 60-90s, so a fixed clock-time trigger would
+#: race it.
+STAGE2_DELAY_AFTER_STAGE1_SECONDS = 30
+
+#: Plausible disruption causes surfaced during environmental reasoning
+#: (stage 2, and the manual /api/simulate/environment trigger).
 DISRUPTION_CAUSES: tuple[str, ...] = (
     "Severe thunderstorm detected over destination",
     "ATC ground stop issued for arrival airport",
@@ -79,16 +114,15 @@ DISRUPTED_PNRS: set[str] = set()
 #: Settings-driven re-plans re-emit the SAME disruption: everyone rides the
 #: same flight, so its delay cannot change just because the traveler profile
 #: or the autonomy budget did. This keeps the dashboard's late-arrival time
-#: stable across configuration changes.
+#: stable across configuration changes. Stage 2 explicitly clears its own
+#: PNR's pin before running, so it rolls a genuinely new delay instead of
+#: replaying stage 1's.
 _PINNED_DISRUPTIONS: dict[str, dict[str, Any]] = {}
 
-#: Whether the forced first scan has already run this process.
-_first_scan_done = False
-
-#: Whether the 30s countdown to the first forced disruption has been armed
-#: for the CURRENT eligible window (cold boot, or since the last reset).
-#: Deliberately NOT set at process boot - see arm_on_first_connect.
-_scan_armed = False
+#: Whether the two-stage sequence has been armed for the CURRENT eligible
+#: window (cold boot, or since the last reset). Deliberately NOT set at
+#: process boot - see arm_on_first_connect.
+_stage_armed = False
 
 #: The background scheduler singleton, started from the FastAPI lifespan.
 scheduler = AsyncIOScheduler(timezone="UTC")
@@ -114,8 +148,10 @@ async def simulate_environment_disruption(
     """Reason about the environment and inject a delay for ``booking``.
 
     Picks a random disruption cause and a 45-120 minute delay (unless pinned
-    by the caller), updates the SQLite record, mirrors the new ETA into the
-    Atlas sandbox, and publishes the full reasoning trace to the event bus.
+    by the caller, or explicit ``delay_minutes``/``cause`` are given - see
+    stage 1's deterministic trigger), updates the SQLite record, mirrors the
+    new ETA into the Atlas sandbox, and publishes the full reasoning trace to
+    the event bus.
 
     Returns:
         A summary dict with ``pnr``, ``cause``, ``delay_minutes``,
@@ -289,8 +325,9 @@ async def run_disruption_pipeline(
     """Full autonomous pipeline for one disrupted booking.
 
     Environment reasoning -> transit repair loop (DisruptionMonitor ->
-    TransitCalculator -> ExecutionOrchestrator) -> HospitalityAgent. Publishes
-    a terminal DONE event so streaming clients close cleanly.
+    TransitCalculator -> ExecutionOrchestrator, with FlightRebookingAgent
+    ahead of them when a connecting flight is at risk) -> HospitalityAgent.
+    Publishes a terminal DONE event so streaming clients close cleanly.
     """
 
     pnr = booking.pnr
@@ -298,7 +335,7 @@ async def run_disruption_pipeline(
         booking, delay_minutes=delay_minutes, cause=cause
     )
 
-    # Transit cascade: monitor -> calculate -> execute (Grab/KTM repair).
+    # Transit cascade: monitor -> (maybe rebook) -> calculate -> execute.
     # Suppress the loop's terminal DONE so the stream stays open for the
     # hospitality handoff; this pipeline emits its own DONE at the end.
     trip_state = await run_trip_agent_loop(
@@ -309,8 +346,21 @@ async def run_disruption_pipeline(
 
     # Hotel protection: negotiate late check-in / escalate past no-show.
     # The autonomy threshold is the user's auto_approve_limit queried from
-    # SQLite inside the HospitalityAgent itself.
-    await _run_hospitality_handoff(pnr, disruption["new_eta"])
+    # SQLite inside the HospitalityAgent itself. When the connection was
+    # actually missed and live-rebooked (see agent_engine.run_trip_agent_loop
+    # 's flight-swap), the passenger's REAL hotel arrival is governed by the
+    # rebooked flight - e.g. OD817 landing SZB at 21:00 - not the original
+    # inbound leg's arrival (e.g. SQ322 landing SIN at 11:30). Negotiate off
+    # whichever one actually determines when Aiman reaches the hotel.
+    rebooking = trip_state.flight_rebooking
+    hotel_eta = (
+        rebooking.new_arrival
+        if rebooking is not None
+        and rebooking.outcome == "BOOKED"
+        and rebooking.new_arrival is not None
+        else disruption["new_eta"]
+    )
+    await _run_hospitality_handoff(pnr, hotel_eta)
 
     await event_bus.publish(
         pnr, AGENT_NAME, "DONE",
@@ -375,6 +425,84 @@ async def replan_trip(pnr: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Two-stage demo: missed-connection rebooking, then weather reschedule
+# ---------------------------------------------------------------------------
+
+
+async def _run_two_stage_demo() -> None:
+    """Stage 1, then STAGE2_DELAY_AFTER_STAGE1_SECONDS after it finishes,
+    stage 2. See the module docstring for the full story and why stage 2 is
+    anchored to stage 1's completion rather than a fixed clock time.
+    """
+
+    pnr = ACTIVE_TRIP_PNR
+    try:
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(FlightBooking).where(FlightBooking.pnr == pnr)
+            )
+            booking = result.scalar_one_or_none()
+        if booking is None:
+            logger.info("Two-stage demo: %s not found.", pnr)
+            return
+
+        logger.info(
+            "Two-stage demo stage 1 starting for %s (+%s min, %r).",
+            pnr, STAGE1_DELAY_MINUTES, STAGE1_CAUSE,
+        )
+        await run_disruption_pipeline(
+            booking, delay_minutes=STAGE1_DELAY_MINUTES, cause=STAGE1_CAUSE
+        )
+        logger.info(
+            "Two-stage demo stage 1 complete for %s; stage 2 in %ss.",
+            pnr, STAGE2_DELAY_AFTER_STAGE1_SECONDS,
+        )
+
+        await asyncio.sleep(STAGE2_DELAY_AFTER_STAGE1_SECONDS)
+
+        # Stage 1's rebooking may have permanently rewritten this SAME row
+        # (see agent_engine._persist_rebooked_flight) - re-fetch fresh
+        # rather than reusing the now-stale `booking` object.
+        async with async_session_factory() as session:
+            result = await session.execute(
+                select(FlightBooking).where(FlightBooking.pnr == pnr)
+            )
+            booking2 = result.scalar_one_or_none()
+        if booking2 is None:
+            logger.info("Two-stage demo: %s missing before stage 2.", pnr)
+            return
+
+        # Clear stage 1's pin so stage 2 rolls a genuinely NEW (random)
+        # delay/cause instead of replaying stage 1's fixed one, and start
+        # ground transit from a clean baseline (same reasoning as
+        # replan_trip: never compound stage 1's already-adjusted times).
+        _PINNED_DISRUPTIONS.pop(pnr, None)
+        mock_store.reset_ground_legs(pnr)
+        await run_disruption_pipeline(booking2)
+        logger.info("Two-stage demo stage 2 complete for %s.", pnr)
+    except Exception:  # noqa: BLE001 - never let a background task crash silently
+        logger.exception("Two-stage demo failed for %s", pnr)
+
+
+def _arm_two_stage_demo(delay_seconds: float | None = None) -> None:
+    """Schedule stage 1 to fire ``delay_seconds`` (default STAGE1_DELAY
+    _SECONDS) from now. Stage 2 is chained internally by
+    :func:`_run_two_stage_demo` itself, not scheduled here.
+    """
+
+    delay = delay_seconds if delay_seconds is not None else STAGE1_DELAY_SECONDS
+    run_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+    scheduler.add_job(
+        _run_two_stage_demo,
+        trigger=DateTrigger(run_date=run_at),
+        id=STAGE_JOB_ID,
+        name="Two-stage demo: missed-connection rebooking, then weather reschedule",
+        max_instances=1,
+        replace_existing=True,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Demo reset (dashboard "Simulate Disruption" button, re-armed)
 # ---------------------------------------------------------------------------
 
@@ -383,13 +511,17 @@ async def reset_demo_trip() -> dict[str, Any]:
     """Restore the active demo trip to a pristine on-time state.
 
     Reproduces a cold process start exactly, without restarting the
-    backend: on-time dashboard now, one guaranteed autonomous disruption
-    ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` later. This clears every piece
-    of process-local state a prior run left behind:
+    backend: on-time dashboard now, then the same scripted two-stage story
+    (missed-connection rebooking, then a weather reschedule) replays from
+    the top. This clears every piece of process-local state a prior run
+    left behind:
 
-    * SQLite ``FlightBooking.current_status`` back to ``ON_TIME``.
+    * SQLite ``FlightBooking`` reset back to the seeded inbound leg (SQ322,
+      LHR->SIN, ON_TIME) - a prior run may have permanently graduated this
+      row to the rebooked flight (see agent_engine._persist_rebooked_flight).
     * The in-memory Atlas sandbox (all trips, not only the active one - it's
-      a single shared store and a full reset is harmless here).
+      a single shared store and a full reset is harmless here) - this also
+      restores ATLASKL1's connecting_flight, consumed by a prior rebooking.
     * The disruption pin + already-disrupted marker for this PNR.
     * The cached transit plan (else the itinerary endpoint would keep
       reporting the previous run's assigned legs).
@@ -398,12 +530,11 @@ async def reset_demo_trip() -> dict[str, Any]:
       nothing from the previous run instead of instantly re-showing a
       "disrupted" trace for a flight that is, again, on time.
 
-    ...and then re-arms the scheduler (:func:`_arm_scan_job`) so the very
-    next tick, exactly ``SIMULATION_FIRST_SCAN_DELAY_SECONDS`` away, is
-    forced - the same guarantee a fresh boot gives. If
-    ``NEXTLEG_SIMULATION_ENABLED=false`` the job is still (re)armed but
-    never fires, since the scheduler itself was never started; the trip
-    just stays on-time until the manual trigger endpoint is called.
+    ...and then re-arms stage 1 (:func:`_arm_two_stage_demo`) so it fires
+    again in ``STAGE1_DELAY_SECONDS`` - the same guarantee a fresh boot
+    gives. If ``NEXTLEG_SIMULATION_ENABLED=false`` the job is still
+    (re)armed but never fires, since the scheduler itself was never started;
+    the trip just stays on-time until the manual trigger endpoint is called.
 
     Returns a summary dict with ``reset`` (bool) and the ``pnr`` touched.
     """
@@ -416,6 +547,11 @@ async def reset_demo_trip() -> dict[str, Any]:
         )
         booking = result.scalar_one_or_none()
         if booking is not None:
+            # Match seed_db.py's ATLASKL1 seed exactly.
+            booking.flight_number = "SQ322"
+            booking.origin = "LHR"
+            booking.destination = "SIN"
+            booking.scheduled_arrival = datetime(2026, 9, 4, 9, 30, tzinfo=_MYT)
             booking.current_status = "ON_TIME"
             await session.commit()
 
@@ -431,29 +567,32 @@ async def reset_demo_trip() -> dict[str, Any]:
     # means a viewer is actively looking at the page RIGHT NOW - that IS
     # the "someone is watching" moment arm_on_first_connect exists to wait
     # for at boot, so there's nothing to defer here.
-    global _scan_armed
-    _scan_armed = True
-    _arm_scan_job()
+    global _stage_armed
+    _stage_armed = True
+    _arm_two_stage_demo()
 
     logger.info(
-        "Demo trip %s reset to a pristine on-time state; next disruption "
-        "forced in %ss.",
+        "Demo trip %s reset to a pristine on-time state; stage 1 forced in "
+        "%ss.",
         pnr,
-        settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
+        STAGE1_DELAY_SECONDS,
     )
     return {"reset": True, "pnr": pnr}
 
 
 # ---------------------------------------------------------------------------
-# Background scan job
+# Manual escape hatch: an extra, on-demand disruption outside the scripted
+# two-stage flow. Never auto-armed - see the module docstring.
 # ---------------------------------------------------------------------------
 
 
 async def run_environment_scan(*, force: bool = False) -> dict[str, Any]:
-    """Target the single active demo trip (ATLASKL1) for disruption.
+    """On-demand disruption for the active demo trip, via the manual trigger
+    endpoint only (``POST /api/simulate/environment``) - never scheduled
+    automatically, so it can never race the two-stage sequence.
 
     Args:
-        force: When ``True`` (manual demo trigger / first startup scan) the
+        force: When ``True`` (the manual endpoint's usual call) the
             probability gate is bypassed so a disruption is guaranteed while
             the trip is still eligible.
 
@@ -494,71 +633,19 @@ async def run_environment_scan(*, force: bool = False) -> dict[str, Any]:
     return {"disrupted": True, **disruption}
 
 
-async def _scan_active_flights() -> None:
-    """APScheduler job: probability-gated scan of the single active trip.
-
-    The very first scan (one interval after startup) is forced so the demo
-    reliably shows the disruption shortly after launch; later scans stay
-    organic.
-    """
-
-    global _first_scan_done
-    try:
-        # The first scan bypasses the probability gate so the demo reliably
-        # disrupts shortly after startup; every later tick stays organic.
-        await run_environment_scan(force=not _first_scan_done)
-        _first_scan_done = True
-    except Exception:  # noqa: BLE001 - never let a job crash the scheduler
-        logger.exception("Environment scan job failed")
-
-
-def _arm_scan_job(delay_seconds: float | None = None) -> None:
-    """(Re)register the scan job so its very next tick fires forced.
-
-    Used both at application startup and by :func:`reset_demo_trip` - in
-    both cases the outcome must be identical: a clean on-time dashboard,
-    then a guaranteed (probability-gate-bypassed) disruption exactly
-    ``delay_seconds`` later, with every subsequent tick reverting to the
-    normal probability-gated cadence. ``replace_existing=True`` lets this
-    safely re-arm a job that's already registered (a reset while the
-    scheduler is running), not just create the first one.
-    """
-
-    global _first_scan_done
-    _first_scan_done = False
-    delay = (
-        delay_seconds
-        if delay_seconds is not None
-        else settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS
-    )
-    first_scan_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-    scheduler.add_job(
-        _scan_active_flights,
-        trigger=IntervalTrigger(
-            seconds=settings.SIMULATION_SCAN_INTERVAL_SECONDS,
-            start_date=first_scan_at,
-        ),
-        id=JOB_ID,
-        name="Autonomous environment scan",
-        max_instances=1,
-        coalesce=True,
-        replace_existing=True,
-    )
-
-
 def start_scheduler() -> None:
     """Start the background scheduler engine.
 
-    Deliberately does NOT arm the scan job yet. Anchoring the "disruption in
-    SIMULATION_FIRST_SCAN_DELAY_SECONDS" countdown to process-boot time only
-    works if a viewer opens the dashboard within that window - in practice
-    the backend is very often started well before anyone actually looks
-    (a developer launching it ahead of time, a demo rehearsal, this exact
-    development session), so the countdown would silently expire unwatched
-    and the dashboard would just show an already-disrupted flight the first
-    time someone opens it - exactly the "why isn't it on-time" complaint
-    this design avoids. The job is armed lazily instead, the moment a
-    client first connects to the active trip's stream - see
+    Deliberately does NOT arm stage 1 yet. Anchoring the "stage 1 in
+    STAGE1_DELAY_SECONDS" countdown to process-boot time only works if a
+    viewer opens the dashboard within that window - in practice the backend
+    is very often started well before anyone actually looks (a developer
+    launching it ahead of time, a demo rehearsal, this exact development
+    session), so the countdown would silently expire unwatched and the
+    dashboard would just show an already-disrupted flight the first time
+    someone opens it - exactly the "why isn't it on-time" complaint this
+    design avoids. The job is armed lazily instead, the moment a client
+    first connects to the active trip's stream - see
     :func:`arm_on_first_connect`, called from the WebSocket/SSE handlers -
     so the countdown always starts from when someone is actually watching.
     """
@@ -566,15 +653,14 @@ def start_scheduler() -> None:
     scheduler.start()
     logger.info(
         "Environment simulator started (armed on first client connection; "
-        "then %ss until the first forced disruption, %ss between scans "
-        "thereafter).",
-        settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
-        settings.SIMULATION_SCAN_INTERVAL_SECONDS,
+        "then %ss until stage 1, %ss between stage 1 finishing and stage 2).",
+        STAGE1_DELAY_SECONDS,
+        STAGE2_DELAY_AFTER_STAGE1_SECONDS,
     )
 
 
 def arm_on_first_connect(trip_id: str) -> None:
-    """Start the disruption countdown the moment a viewer actually connects.
+    """Start the two-stage demo the moment a viewer actually connects.
 
     A no-op unless ALL of: this is the single active demo trip, it hasn't
     already been armed for the current window (cold boot, or since the
@@ -583,16 +669,16 @@ def arm_on_first_connect(trip_id: str) -> None:
     first eligible call in a window does anything.
     """
 
-    global _scan_armed
-    if _scan_armed or trip_id != ACTIVE_TRIP_PNR or trip_id in DISRUPTED_PNRS:
+    global _stage_armed
+    if _stage_armed or trip_id != ACTIVE_TRIP_PNR or trip_id in DISRUPTED_PNRS:
         return
-    _scan_armed = True
-    _arm_scan_job()
+    _stage_armed = True
+    _arm_two_stage_demo()
     logger.info(
         "Environment simulator armed by first client connection for %s: "
-        "forced disruption in %ss.",
+        "stage 1 forced in %ss.",
         trip_id,
-        settings.SIMULATION_FIRST_SCAN_DELAY_SECONDS,
+        STAGE1_DELAY_SECONDS,
     )
 
 
